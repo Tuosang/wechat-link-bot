@@ -196,6 +196,9 @@ async def _async_main(config: Config) -> None:
         vault=config.hermes.obsidian_vault,
         subfolder=config.hermes.obsidian_subfolder,
         summarize=config.hermes.summarize,
+        inner_vault=config.hermes.inner_obsidian_vault,
+        inner_subfolder=config.hermes.inner_obsidian_subfolder,
+        sensitive_keywords=config.hermes.sensitive_keywords,
     )
 
     adb = AdbDriver()
