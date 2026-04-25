@@ -128,6 +128,19 @@ def dispatch(url: str, context: dict) -> None:
     # Step 2: optionally write Obsidian Markdown via obsidian_writer.
     cfg = _OBSIDIAN_CONFIG
     if cfg and _is_obsidian_writable(url):
+        # Cross-day dedup: same article forwarded multiple times within 24h
+        # only generates one Obsidian doc. Audit JSONL above is *not* gated.
+        from .dedup import recently_captured, record_capture
+
+        prior = recently_captured(url)
+        if prior is not None:
+            logger.info(
+                "hermes_bridge.dedup_hit: url=%s prior=%s (skipping Obsidian write)",
+                url,
+                prior,
+            )
+            return
+
         try:
             from .obsidian_writer import write_article  # local import: keeps
             # hermes_bridge importable even if requests/bs4 aren't installed.
@@ -139,6 +152,10 @@ def dispatch(url: str, context: dict) -> None:
                 subfolder=cfg["subfolder"],
                 summarize=cfg["summarize"],
             )
+            # Only record successful writes; skeleton/error files shouldn't
+            # occupy the 24h dedup slot — let the next forward retry the fetch.
+            if result.status in ("ok", "no_summary"):
+                record_capture(url, result.path)
             logger.info(
                 "hermes_bridge.obsidian_wrote: status=%s path=%s",
                 result.status,
