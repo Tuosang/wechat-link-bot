@@ -132,9 +132,21 @@ set -a && source .env && set +a && PYTHONPATH=src .venv/bin/python -m wxbot --co
 ## 未来开发线索（按优先级）
 
 ### P1 — 影响日常使用
-- [ ] **refresh_doc.py 集成到 wxbot CLI**（变成 `python -m wxbot refresh <path>`）
-- [ ] **Inner-Library 路由**：当通知里出现敏感关键词（HR / 合同 / 客户）时改写到 Inner-Library 而不是 X_Lab_Library
-- [ ] **去重跨天**：同一 source URL 24h 内只生成一次文档（防重复转发）
+- [x] **refresh_doc.py 集成到 wxbot CLI** ✅ 2026-04-26
+      - `python -m wxbot refresh <path>` 走 `obsidian_writer.refresh_article`
+      - 复用 `_render_markdown` 单一渲染源（不再有重复 markdown 模板）
+      - 保留 `created` / `captured_at` / `## 我的笔记` 段
+      - `scripts/refresh_doc.py` 仍存在但变成同 API 的薄壳
+- [x] **Inner-Library 路由** ✅ 2026-04-26
+      - 配置：`hermes.inner_obsidian_vault` / `inner_obsidian_subfolder` / `sensitive_keywords`
+      - 命中（group/sender/message_text/title/url 任一含关键词）走 Inner-Library，否则 X_Lab_Library
+      - inner_vault 未配置但命中关键词 → fallback 到 public + WARNING（不静默丢）
+      - 默认敏感词：HR / 合同 / 客户 / 内部 / 私（可在 config.yaml 覆盖）
+- [x] **去重跨天** ✅ 2026-04-26
+      - `wxbot/dedup.py` 模块：`~/Documents/wxbot-inbox/dedup.jsonl` 持久化
+      - URL key：mp.weixin 折叠到 `/s/<token>`，其他 URL 去掉 fragment
+      - 默认 24h 窗；命中时跳过 Obsidian 写入（**审计 JSONL 仍写**，不漏）
+      - skeleton/error 文件不占 dedup 名额（下次转发会重试）
 
 ### P2 — 新场景
 - [ ] **图片消息处理**：`uv sync` 装 OCR，ADB 自动 tap 卡片 → 截图 → OCR → Sogou

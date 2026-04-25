@@ -146,6 +146,133 @@ def write_article(
     return WriteResult(path=path, status=status, title=article.title, summary=summary)
 
 
+def refresh_article(
+    doc_path: Path,
+    *,
+    summarize: bool = True,
+    timeout: float = 120.0,
+) -> WriteResult:
+    """Re-fetch + re-summarize an existing capture doc, overwriting in place.
+
+    Reads ``source:`` from the doc's frontmatter, runs the same fetch/summary/
+    render pipeline as :func:`write_article`, and writes back to the same
+    path. Preserves:
+
+      * ``created`` field (so the original capture date is kept)
+      * ``captured_at`` field
+      * the user's hand-written content under the ``## 我的笔记`` heading
+
+    Use case: ``write_article`` produced a ``status: pending-manual`` skeleton
+    because the auto-discovered URL was throttled. The user manually pasted a
+    fresh canonical permalink into ``source:`` and runs ``wxbot refresh`` to
+    finish the capture.
+
+    Raises ``ValueError`` if the doc has no frontmatter or no ``source:`` URL,
+    and ``RuntimeError`` if the fetch returns only the throttled error page.
+    """
+    text = doc_path.read_text(encoding="utf-8")
+    fm_match = re.match(r"^---\n(.*?)\n---\n(.*)$", text, re.S)
+    if not fm_match:
+        raise ValueError(f"{doc_path}: no YAML frontmatter")
+    fm_block, old_body = fm_match.group(1), fm_match.group(2)
+
+    fm = _parse_simple_frontmatter(fm_block)
+    url = fm.get("source", "").strip()
+    if not url:
+        raise ValueError(f"{doc_path}: no 'source:' field in frontmatter")
+
+    # Decode 群聊或个人 / 分享人 back into the context shape that
+    # _render_markdown expects (group + sender, where sender=None signals
+    # a private chat).
+    chat_label = fm.get("群聊或个人", "").strip()
+    share_person = fm.get("分享人", "").strip()
+    if chat_label.startswith("【群聊】"):
+        group = chat_label[len("【群聊】"):].strip()
+        sender = share_person or None
+    elif chat_label.startswith("【个人】"):
+        group = chat_label[len("【个人】"):].strip()
+        sender = None  # private — _render_markdown writes 【个人】 from this
+    else:
+        group = chat_label
+        sender = share_person or None
+
+    context: dict[str, Any] = {
+        "group": group,
+        "sender": sender,
+        "captured_at": fm.get("captured_at", "").strip() or None,
+    }
+
+    article = _fetch_and_parse(url, timeout=timeout)
+    if _looks_like_partial_body(article):
+        raise RuntimeError(
+            f"fetch returned only framework HTML (body_chars={len(article.body_text)}, "
+            f"title={article.title!r}). mp.weixin throttling likely; try a different URL."
+        )
+
+    summary: str | None = None
+    if summarize:
+        try:
+            summary = _summarize_with_claude(article)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("obsidian_writer.refresh_summarize_failed: %s", exc)
+
+    rendered = _render_markdown(article, context, summary)
+
+    # Preserve the original `created` date — _render_markdown defaults it to
+    # today, but on refresh we want the doc's history to remain intact.
+    original_created = fm.get("created", "").strip()
+    if original_created:
+        rendered = re.sub(
+            r"^created: .*$", f"created: {original_created}", rendered, count=1, flags=re.M
+        )
+
+    # Preserve user's hand-written notes under "## 我的笔记".
+    user_notes = _extract_user_notes(old_body)
+    if user_notes and user_notes.strip() != "<!-- 留给手写 -->":
+        rendered = _splice_user_notes(rendered, user_notes)
+
+    doc_path.write_text(rendered, encoding="utf-8")
+    status = "ok" if summary else "no_summary"
+    logger.info(
+        "obsidian_writer.refreshed",
+        path=str(doc_path),
+        status=status,
+        title=article.title,
+    )
+    return WriteResult(path=doc_path, status=status, title=article.title, summary=summary)
+
+
+def _parse_simple_frontmatter(fm_block: str) -> dict[str, str]:
+    """Quick frontmatter parser for top-level scalar fields only.
+
+    We only need ``source`` / ``created`` / ``captured_at`` / ``群聊或个人`` /
+    ``分享人`` — all single-line scalars. Lists (``tags:``) are skipped.
+    """
+    out: dict[str, str] = {}
+    for line in fm_block.splitlines():
+        # Top-level key (no leading whitespace) followed by ': value'.
+        m = re.match(r"^([一-鿿_A-Za-z][一-鿿_A-Za-z0-9]*)\s*:\s*(.*)$", line)
+        if m:
+            out[m.group(1)] = m.group(2)
+    return out
+
+
+def _extract_user_notes(body: str) -> str:
+    """Return content between '## 我的笔记' and the next '## ' or '---'."""
+    m = re.search(r"## 我的笔记\s*\n+(.*?)(?=\n## |\n---\n|\Z)", body, re.S)
+    return m.group(1).rstrip() if m else ""
+
+
+def _splice_user_notes(rendered: str, notes: str) -> str:
+    """Replace the placeholder '<!-- 留给手写 -->' with preserved user notes."""
+    return re.sub(
+        r"(## 我的笔记\n\n)<!-- 留给手写 -->",
+        lambda mm: mm.group(1) + notes,
+        rendered,
+        count=1,
+    )
+
+
 # ---------------------------------------------------------------- fetch + parse
 
 
@@ -540,10 +667,13 @@ def _write_skeleton(
         "> 3. 在终端跑：",
         ">",
         "> ```bash",
-        "> ~/wechat-link-bot/scripts/refresh_doc.py \"<本文件的绝对路径>\"",
+        "> cd ~/wechat-link-bot/orchestrator",
+        "> set -a && source .env && set +a",
+        "> .venv/bin/python -m wxbot refresh \"<本文件的绝对路径>\"",
         "> ```",
         ">",
-        "> 脚本会重新抓正文 + 跑 Opus 摘要，自动覆盖本文件。",
+        "> 也可以用旧脚本 `~/wechat-link-bot/scripts/refresh_doc.py <path>`（同一逻辑）。",
+        "> 命令会重新抓正文 + 跑 Opus 摘要，自动覆盖本文件，但保留 `## 我的笔记` 段。",
         "",
         "## 故障详情",
         "",
@@ -585,4 +715,5 @@ __all__ = [
     "ParsedArticle",
     "WriteResult",
     "write_article",
+    "refresh_article",
 ]

@@ -196,6 +196,9 @@ async def _async_main(config: Config) -> None:
         vault=config.hermes.obsidian_vault,
         subfolder=config.hermes.obsidian_subfolder,
         summarize=config.hermes.summarize,
+        inner_vault=config.hermes.inner_obsidian_vault,
+        inner_subfolder=config.hermes.inner_obsidian_subfolder,
+        sensitive_keywords=config.hermes.sensitive_keywords,
     )
 
     adb = AdbDriver()
@@ -270,7 +273,10 @@ async def _async_main(config: Config) -> None:
                 raise exc
 
 
-@click.command(context_settings={"help_option_names": ["-h", "--help"]})
+@click.group(
+    invoke_without_command=True,
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 @click.option(
     "--config",
     "config_path",
@@ -281,9 +287,21 @@ async def _async_main(config: Config) -> None:
 )
 @click.option("-v", "--verbose", is_flag=True, help="Enable debug logging.")
 @click.version_option(__version__, prog_name="wxbot")
-def cli(config_path: Path, verbose: bool) -> None:
-    """Run the wxbot Mac orchestrator."""
+@click.pass_context
+def cli(ctx: click.Context, config_path: Path, verbose: bool) -> None:
+    """wxbot Mac orchestrator.
+
+    With no subcommand, runs the orchestrator (preserves the historical
+    `python -m wxbot --config X` invocation used by run_orchestrator.sh).
+    """
     _configure_logging(verbose)
+    ctx.ensure_object(dict)
+    ctx.obj["config_path"] = config_path
+    ctx.obj["verbose"] = verbose
+
+    if ctx.invoked_subcommand is not None:
+        return
+
     try:
         config = load_config(config_path)
     except FileNotFoundError as exc:
@@ -298,6 +316,59 @@ def cli(config_path: Path, verbose: bool) -> None:
         asyncio.run(_async_main(config))
     except KeyboardInterrupt:
         pass
+
+
+@cli.command("refresh")
+@click.argument(
+    "doc_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+)
+@click.option(
+    "--no-summarize",
+    is_flag=True,
+    help="Skip the Opus summarization step (just re-fetch and re-render).",
+)
+@click.option(
+    "--timeout",
+    type=float,
+    default=120.0,
+    show_default=True,
+    help="curl fetch timeout in seconds.",
+)
+def refresh_cmd(doc_path: Path, no_summarize: bool, timeout: float) -> None:
+    """Re-fetch + re-summarize an existing capture doc using its source URL.
+
+    Reads the `source:` field from frontmatter, runs the same fetch/summary
+    pipeline as a fresh capture, and overwrites the doc — preserving
+    `created`, `captured_at`, and the user's `## 我的笔记` content.
+
+    Typical use: wxbot wrote a `status: pending-manual` skeleton because
+    mp.weixin's anti-scrape blocked the auto URL. Manually paste a fresh
+    canonical permalink into `source:` and run this to populate the summary.
+    """
+    from .obsidian_writer import refresh_article
+
+    click.echo(f"refreshing: {doc_path}")
+    try:
+        result = refresh_article(
+            doc_path.expanduser().resolve(),
+            summarize=not no_summarize,
+            timeout=timeout,
+        )
+    except (ValueError, RuntimeError) as exc:
+        click.echo(f"error: {exc}", err=True)
+        sys.exit(1)
+    except Exception as exc:  # noqa: BLE001
+        click.echo(f"error: {type(exc).__name__}: {exc}", err=True)
+        sys.exit(1)
+
+    click.echo(f"  title:  {result.title}")
+    click.echo(f"  status: {result.status}")
+    if result.summary:
+        click.echo(f"  summary: {len(result.summary)} chars")
+    else:
+        click.echo("  summary: (none — set --no-summarize or check ANTHROPIC_AUTH_TOKEN)")
+    click.echo(f"wrote {result.path}")
 
 
 if __name__ == "__main__":
