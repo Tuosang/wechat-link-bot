@@ -227,8 +227,27 @@ def dispatch(url: str, context: dict) -> None:
 
 
 def _is_obsidian_writable(url: str) -> bool:
-    """Sites we know how to extract title/body from."""
-    return "mp.weixin.qq.com" in url
+    """Sites we know how to extract title/body from.
+
+    See :mod:`wxbot.fetchers` for the per-source extractors. Adding a host
+    here without a matching fetcher is harmless — the writer falls back to
+    its generic ``article``/``main`` selector — but the per-source ones give
+    much better titles, authors, and bodies.
+    """
+    if not isinstance(url, str):
+        return False
+    needles = (
+        "mp.weixin.qq.com",
+        "youtube.com",
+        "youtu.be",
+        "v.douyin.com",
+        "douyin.com",
+        "iesdouyin.com",
+        "xhslink.com",
+        "xiaohongshu.com",
+        "xhs.cn",
+    )
+    return any(n in url for n in needles)
 
 
 __all__ = ["dispatch", "configure_obsidian"]

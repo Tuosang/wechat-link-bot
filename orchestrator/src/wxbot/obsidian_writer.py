@@ -56,13 +56,21 @@ _FILENAME_BANNED = re.compile(r"[/\\:*?\"<>|\x00-\x1f]")
 
 @dataclass(frozen=True)
 class ParsedArticle:
-    """Structured view of a fetched WeChat article."""
+    """Structured view of a fetched article (any source).
+
+    ``source_label`` and ``tag`` let per-source fetchers customise the
+    rendered frontmatter / banner without us hard-coding "微信公众号" /
+    "wechat-mp". They default to the WeChat values for backward
+    compatibility with any caller still constructing ParsedArticle directly.
+    """
 
     title: str
-    account: str | None      # 公众号 name (e.g. "机器之心")
-    description: str | None  # meta description, often the lead paragraph
-    body_text: str           # plain text of the article body
-    canonical_url: str       # the URL we ended up at (post-redirect)
+    account: str | None       # author / channel / nickname
+    description: str | None   # meta description, often the lead paragraph
+    body_text: str            # plain text of the article body
+    canonical_url: str        # the URL we ended up at (post-redirect)
+    source_label: str = "微信公众号"  # 原作者 prefix (e.g. "YouTube 频道")
+    tag: str = "wechat-mp"            # frontmatter tag (e.g. "youtube")
 
 
 @dataclass(frozen=True)
@@ -277,10 +285,22 @@ def _splice_user_notes(rendered: str, notes: str) -> str:
 
 
 def _fetch_and_parse(url: str, *, timeout: float) -> ParsedArticle:
-    """Fetch the article page and parse it. The given ``url`` may be a Sogou
-    signed redirect URL whose signature has a short TTL; on retry we attempt
-    to extract the canonical mp.weixin permalink (no signature) and use it.
+    """Fetch the article page and parse it.
+
+    Dispatches to a per-source fetcher in :mod:`wxbot.fetchers` when the URL
+    matches a known site (mp.weixin / YouTube / Douyin / Xiaohongshu). Falls
+    back to the generic curl + ``article``/``main`` extractor below for
+    everything else (kept verbatim to avoid regressing already-working
+    generic links).
     """
+    # Local import: the fetchers package imports this module (for ParsedArticle
+    # / _fetch_via_curl), so we'd otherwise hit a circular import at module load.
+    from .fetchers import fetch_for_url
+
+    routed = fetch_for_url(url, timeout=timeout)
+    if routed is not None:
+        return routed
+
     html_text, final_url = _fetch_via_curl(url, timeout=timeout)
     # If we got the mp.weixin error page (small body whose JS bundle is
     # `error-legacy.js`), the signed URL's signature has expired or been
@@ -418,7 +438,19 @@ def _looks_like_partial_body(article: ParsedArticle) -> bool:
     in the first ~5KB; the article body comes later. When throttled / curl
     times out early, we end up with the framework only — the body extractor
     falls back to ``html_text[:5000]`` which is just JS, not Chinese prose.
+
+    This check is intentionally **mp.weixin-specific**: YouTube transcripts
+    can legitimately be empty, Douyin / Xiaohongshu posts are often short
+    (a one-line caption). For those sources we'd rather write a small note
+    with whatever we got than throw a "pending-manual" skeleton — the
+    fetcher already surfaces failure reasons inside ``body_text``.
     """
+    # Per-source fetchers (YouTube / Douyin / Xiaohongshu) set tag != wechat-mp;
+    # bypass the throttle-detection heuristic entirely for those.
+    tag = getattr(article, "tag", None) or "wechat-mp"
+    if tag != "wechat-mp":
+        return False
+
     body = article.body_text or ""
     # Empty or near-empty body
     if len(body) < 200:
@@ -476,13 +508,18 @@ def _summarize_with_claude(article: ParsedArticle) -> str | None:
     # Prompt explicitly avoids markdown ## headings since the writer wraps the
     # response with its own "## 摘要 / 关键要点" section header (avoids nested
     # heading hierarchy in the rendered note).
+    source_label = getattr(article, "source_label", None) or "微信公众号"
+    # YouTube body is a transcript with [mm:ss] prefixes; cue Opus to ignore
+    # the timestamps when summarising. For Douyin / Xiaohongshu the body is
+    # a short post description — phrasing as "内容" works for all.
+    kind_word = "视频字幕" if source_label.startswith("YouTube") else "内容"
     user_prompt = (
-        "以下是一篇微信公众号文章，请用中文输出：\n"
+        f"以下是来自「{source_label}」的{kind_word}，请用中文输出：\n"
         "**第一部分：摘要**（一段 2-3 句话，聚焦核心论点和结论，不要 markdown 标题）\n"
         "**第二部分：关键要点**（3-5 条 bullet，每条以 `- **xxx**：xxx` 格式开头）\n\n"
         "请用 `---` 一行分隔两部分。不要在响应中加任何 `##` 或 `#` 标题。\n\n"
         f"标题：{article.title}\n"
-        f"公众号：{article.account or '未知'}\n\n"
+        f"作者/来源：{article.account or '未知'}\n\n"
         f"正文：\n{body}"
     )
 
@@ -534,7 +571,10 @@ def _render_markdown(
         timespec="seconds"
     )
 
-    tags = ["clipping", "wechat-mp"]
+    # Per-source tag (wechat-mp / youtube / douyin / xiaohongshu) plus the
+    # generic "clipping" classifier so existing Obsidian queries keep working.
+    source_tag = getattr(article, "tag", None) or "wechat-mp"
+    tags = ["clipping", source_tag]
     # Optional: pull a topic tag from group name if it has one (cheap heuristic).
     group = (context.get("group") or "").strip()
     if "AI" in group:
@@ -562,7 +602,10 @@ def _render_markdown(
         f"updated: {today}",
     ]
     if article.account:
-        fm_lines.append(f"原作者: 微信公众号｜{article.account}")
+        # Per-source label keeps the "原作者: <kind>｜<name>" shape but lets
+        # YouTube / Douyin / Xiaohongshu show their own kind word.
+        source_label = getattr(article, "source_label", None) or "微信公众号"
+        fm_lines.append(f"原作者: {source_label}｜{article.account}")
     fm_lines.append(f"群聊或个人: {chat_label}")
     fm_lines.append(f"分享人: {share_person}")
     fm_lines.append(f"captured_at: {captured_at}")
@@ -575,7 +618,8 @@ def _render_markdown(
     # Capture banner.
     banner_lines = ["> [!info]+ 自动捕获 by wxbot"]
     if article.account:
-        banner_lines.append(f"> - **公众号**：{article.account}")
+        banner_label = getattr(article, "source_label", None) or "公众号"
+        banner_lines.append(f"> - **{banner_label}**：{article.account}")
     banner_lines.append(f"> - **{'群聊' if sender else '个人'}**：{group or '(unknown)'}")
     if sender:
         banner_lines.append(f"> - **分享人**：{sender}")
