@@ -58,3 +58,24 @@ hermes:
     - "客户"
     - "内部"
     - "私"
+
+# 主动回复（active reply / send）配置。仅在调用 `wxbot reply --text ...` 时使用。
+# 详见 docs/REPLY_SETUP.md（包含坐标校准步骤和 ADBKeyBoard 安装方法）。
+reply:
+  # "clipboard"：用 pbcopy + ADB 长按粘贴；零 sideload，但 macOS↔Android
+  #              剪贴板需要用户自己同步（Universal Clipboard / scrcpy 手动 Cmd-V）。
+  # "adbkeyboard"：用 ADBKeyBoard IME 直接广播文本（支持中文）；
+  #                需要先 sideload ADBKeyBoard.apk 并设为默认输入法。
+  method: "clipboard"
+
+  # 输入框中心点（长按出粘贴菜单 / 点击聚焦），默认是 Z Flip5 (1080×2640) 的猜测值，必须重校。
+  input_field_xy: [540, 2100]
+
+  # 长按弹出菜单里"粘贴"按钮相对输入框的偏移（不同 Android 皮肤位置不同）。
+  paste_button_offset: [0, -150]
+
+  # 发送按钮的中心点（输入文字后聊天右下角的"发送"）。
+  send_button_xy: [1000, 2100]
+
+  # 每个手势之间的等待，单位毫秒（OneUI 长按菜单弹出大约 200-300ms）。
+  gesture_delay_ms: 350

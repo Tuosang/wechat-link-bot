@@ -52,6 +52,22 @@ class HermesConfig:
 
 
 @dataclass(frozen=True)
+class ReplyConfig:
+    """Outbound-reply (active send) coordinates and method.
+
+    See ``wxbot.reply`` for what each field drives. Coordinates default to
+    Samsung Galaxy Z Flip5 outer-screen guesses and **must** be calibrated
+    per device. Method is one of ``"clipboard"`` or ``"adbkeyboard"``.
+    """
+
+    method: str = "clipboard"
+    input_field_xy: tuple[int, int] = (540, 2100)
+    paste_button_offset: tuple[int, int] = (0, -150)
+    send_button_xy: tuple[int, int] = (1000, 2100)
+    gesture_delay_ms: int = 350
+
+
+@dataclass(frozen=True)
 class Config:
     """Top-level orchestrator configuration.
 
@@ -72,6 +88,7 @@ class Config:
     server: ServerConfig = field(default_factory=ServerConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
     hermes: HermesConfig = field(default_factory=HermesConfig)
+    reply: ReplyConfig = field(default_factory=ReplyConfig)
 
 
 def _require(cfg: dict, key: str, ctx: str) -> object:
@@ -174,6 +191,11 @@ def load_config(path: Path) -> Config:
             f"config: 'capture_mode' must be 'filtered' or 'all', got {capture_mode!r}"
         )
 
+    reply_raw = raw.get("reply", {}) or {}
+    if not isinstance(reply_raw, dict):
+        raise ValueError("config: 'reply' must be a mapping")
+    reply = _parse_reply(reply_raw)
+
     return Config(
         auth_token=auth_token,
         target_groups=list(target_groups),
@@ -182,4 +204,43 @@ def load_config(path: Path) -> Config:
         server=server,
         vision=vision,
         hermes=hermes,
+        reply=reply,
+    )
+
+
+def _parse_reply(raw: dict) -> ReplyConfig:
+    """Parse the optional ``reply:`` block. Defaults preserved when omitted."""
+    method = str(raw.get("method", "clipboard")).strip()
+    if method not in ("clipboard", "adbkeyboard"):
+        raise ValueError(
+            f"config: 'reply.method' must be 'clipboard' or 'adbkeyboard', got {method!r}"
+        )
+
+    def _xy(name: str, default: tuple[int, int]) -> tuple[int, int]:
+        val = raw.get(name, list(default))
+        if not isinstance(val, list) or len(val) != 2:
+            raise ValueError(f"config: 'reply.{name}' must be a [x, y] list of two ints")
+        try:
+            return (int(val[0]), int(val[1]))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"config: 'reply.{name}' contains non-integer values") from exc
+
+    input_field_xy = _xy("input_field_xy", (540, 2100))
+    paste_button_offset = _xy("paste_button_offset", (0, -150))
+    send_button_xy = _xy("send_button_xy", (1000, 2100))
+
+    delay = raw.get("gesture_delay_ms", 350)
+    try:
+        delay_int = int(delay)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("config: 'reply.gesture_delay_ms' must be an integer") from exc
+    if delay_int < 0:
+        raise ValueError("config: 'reply.gesture_delay_ms' must be >= 0")
+
+    return ReplyConfig(
+        method=method,
+        input_field_xy=input_field_xy,
+        paste_button_offset=paste_button_offset,
+        send_button_xy=send_button_xy,
+        gesture_delay_ms=delay_int,
     )

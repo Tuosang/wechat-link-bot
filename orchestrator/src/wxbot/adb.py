@@ -133,6 +133,34 @@ class AdbDriver:
         """Convenience: long-press at ``(x, y)`` (implemented via ``swipe``)."""
         await self.swipe(x, y, x, y, duration_ms=duration_ms, device_serial=device_serial)
 
+    async def key_event(self, keycode: int | str, *, device_serial: str | None = None) -> None:
+        """Inject a keyevent (e.g. ``KEYCODE_PASTE`` = 279)."""
+        await self._run(
+            ["shell", "input", "keyevent", str(keycode)],
+            device_serial=device_serial,
+            timeout=10.0,
+            capture_stdout=False,
+        )
+
+    async def shell(
+        self,
+        argv: list[str],
+        *,
+        device_serial: str | None = None,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> str:
+        """Run an arbitrary ``adb shell`` command and return decoded stdout.
+
+        Use for IME-broker style broadcasts (ADBKeyBoard) and other one-off
+        invocations not worth a dedicated wrapper.
+        """
+        stdout, _ = await self._run(
+            ["shell", *argv],
+            device_serial=device_serial,
+            timeout=timeout,
+        )
+        return stdout.decode("utf-8", errors="replace")
+
     async def dumpsys_notification(self, *, device_serial: str | None = None) -> str:
         """Run ``adb shell dumpsys notification`` and return the raw output.
 

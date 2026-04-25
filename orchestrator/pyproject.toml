@@ -18,6 +18,10 @@ dependencies = [
     "beautifulsoup4>=4.12",
     "lxml>=5.1",
     "pillow>=10.2",
+    # YouTube transcript extraction. Pure Python, no headless browser.
+    # Soft-imported in fetchers/youtube.py so missing install degrades to
+    # a placeholder body instead of a hard failure.
+    "youtube-transcript-api>=0.6",
 ]
 
 [project.scripts]
