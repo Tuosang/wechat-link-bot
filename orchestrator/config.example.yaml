@@ -46,3 +46,15 @@ hermes:
   # `anthropic` Python SDK installed AND the ANTHROPIC_API_KEY env var set.
   # Falls back to "no summary" gracefully when either is missing.
   summarize: true
+
+  # 私有 vault：含 sensitive_keywords 的消息走这里。留空则全部走公共 vault。
+  inner_obsidian_vault: "~/Workspaces/Inner-Library"
+  inner_obsidian_subfolder: "03-AI日报"
+
+  # 子串匹配（context 里 group/sender/message_text/title/url 任意一段含关键词即命中）
+  sensitive_keywords:
+    - "HR"
+    - "合同"
+    - "客户"
+    - "内部"
+    - "私"

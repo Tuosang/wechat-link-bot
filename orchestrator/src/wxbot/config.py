@@ -32,12 +32,23 @@ class HermesConfig:
     parses it, optionally summarizes (if ``summarize=True`` and an
     ``ANTHROPIC_API_KEY`` is set in the environment), and writes a structured
     Markdown file under ``<obsidian_vault>/<obsidian_subfolder>/``.
+
+    Sensitive routing: when any string in ``sensitive_keywords`` is found as a
+    substring of the dispatch context (group / sender / message_text / title /
+    url), the markdown is written to ``inner_obsidian_vault`` instead of the
+    public vault. If ``inner_obsidian_vault`` is None, sensitive matches fall
+    back to the public vault with a WARNING log.
     """
 
     inbox_path: Path = Path("~/Documents/wxbot-inbox").expanduser()
     obsidian_vault: Path | None = None
     obsidian_subfolder: str = "01-收件箱"
     summarize: bool = True
+    inner_obsidian_vault: Path | None = None
+    inner_obsidian_subfolder: str = "03-AI日报"
+    sensitive_keywords: list[str] = field(
+        default_factory=lambda: ["HR", "合同", "客户", "内部", "私"]
+    )
 
 
 @dataclass(frozen=True)
@@ -123,11 +134,38 @@ def load_config(path: Path) -> Config:
     )
     obsidian_subfolder = str(hermes_raw.get("obsidian_subfolder", "01-收件箱"))
     summarize = bool(hermes_raw.get("summarize", True))
+
+    inner_vault_raw = hermes_raw.get("inner_obsidian_vault")
+    if inner_vault_raw is not None and not isinstance(inner_vault_raw, str):
+        raise ValueError("config: 'hermes.inner_obsidian_vault' must be a string or null")
+    inner_obsidian_vault = (
+        Path(inner_vault_raw).expanduser() if inner_vault_raw else None
+    )
+
+    inner_subfolder_raw = hermes_raw.get("inner_obsidian_subfolder", "03-AI日报")
+    if not isinstance(inner_subfolder_raw, str):
+        raise ValueError("config: 'hermes.inner_obsidian_subfolder' must be a string")
+    inner_obsidian_subfolder = inner_subfolder_raw
+
+    sensitive_default = ["HR", "合同", "客户", "内部", "私"]
+    sensitive_raw = hermes_raw.get("sensitive_keywords", sensitive_default)
+    if sensitive_raw is None:
+        sensitive_keywords = list(sensitive_default)
+    else:
+        if not isinstance(sensitive_raw, list) or not all(
+            isinstance(x, str) for x in sensitive_raw
+        ):
+            raise ValueError("config: 'hermes.sensitive_keywords' must be a list of strings")
+        sensitive_keywords = list(sensitive_raw)
+
     hermes = HermesConfig(
         inbox_path=inbox,
         obsidian_vault=obsidian_vault,
         obsidian_subfolder=obsidian_subfolder,
         summarize=summarize,
+        inner_obsidian_vault=inner_obsidian_vault,
+        inner_obsidian_subfolder=inner_obsidian_subfolder,
+        sensitive_keywords=sensitive_keywords,
     )
 
     capture_mode = str(raw.get("capture_mode", "filtered")).strip()

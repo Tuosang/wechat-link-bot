@@ -45,8 +45,19 @@ def configure_obsidian(
     vault: Path | None,
     subfolder: str = "01-收件箱",
     summarize: bool = True,
+    *,
+    inner_vault: Path | None = None,
+    inner_subfolder: str = "03-AI日报",
+    sensitive_keywords: list[str] | None = None,
 ) -> None:
-    """Configure the Obsidian write step. Pass ``vault=None`` to disable."""
+    """Configure the Obsidian write step. Pass ``vault=None`` to disable.
+
+    Sensitive routing: if ``sensitive_keywords`` is non-empty and the dispatch
+    context contains any of those substrings, the article is written to
+    ``inner_vault``/``inner_subfolder`` instead of the public ``vault``. When
+    ``inner_vault`` is None but a keyword matches, the dispatcher falls back to
+    the public vault with a WARNING log.
+    """
     global _OBSIDIAN_CONFIG
     with _OBSIDIAN_LOCK:
         if vault is None:
@@ -57,11 +68,17 @@ def configure_obsidian(
                 "vault": Path(vault).expanduser(),
                 "subfolder": subfolder,
                 "summarize": summarize,
+                "inner_vault": Path(inner_vault).expanduser() if inner_vault else None,
+                "inner_subfolder": inner_subfolder,
+                "sensitive_keywords": list(sensitive_keywords) if sensitive_keywords else [],
             }
             logger.info(
-                "hermes_bridge: Obsidian write enabled, vault=%s, summarize=%s",
+                "hermes_bridge: Obsidian write enabled, vault=%s, summarize=%s, "
+                "inner_vault=%s, sensitive_keywords=%s",
                 vault,
                 summarize,
+                inner_vault,
+                _OBSIDIAN_CONFIG["sensitive_keywords"],
             )
 
 
@@ -128,17 +145,71 @@ def dispatch(url: str, context: dict) -> None:
     # Step 2: optionally write Obsidian Markdown via obsidian_writer.
     cfg = _OBSIDIAN_CONFIG
     if cfg and _is_obsidian_writable(url):
+        # Cross-day dedup: same article forwarded multiple times within 24h
+        # only generates one Obsidian doc. Audit JSONL above is *not* gated.
+        from .dedup import recently_captured, record_capture
+
+        prior = recently_captured(url)
+        if prior is not None:
+            logger.info(
+                "hermes_bridge.dedup_hit: url=%s prior=%s (skipping Obsidian write)",
+                url,
+                prior,
+            )
+            return
+
         try:
             from .obsidian_writer import write_article  # local import: keeps
             # hermes_bridge importable even if requests/bs4 aren't installed.
 
+            # Sensitive-keyword routing: pick inner vs. public vault based on
+            # substring match against the visible dispatch context (group /
+            # sender / message_text / title) plus the URL itself.
+            ctx_for_match = context or {}
+            haystack = " ".join(
+                str(ctx_for_match.get(k, "") or "")
+                for k in ("group", "sender", "message_text", "title")
+            ) + " " + url
+            matched_keyword: str | None = None
+            for kw in cfg.get("sensitive_keywords") or []:
+                if kw and kw in haystack:
+                    matched_keyword = kw
+                    break
+
+            inner_vault = cfg.get("inner_vault")
+            if matched_keyword and inner_vault is not None:
+                vault_root = inner_vault
+                subfolder_used = cfg.get("inner_subfolder", "03-AI日报")
+                routed_inner = True
+            else:
+                if matched_keyword and inner_vault is None:
+                    logger.warning(
+                        "hermes_bridge.sensitive_no_inner_vault keyword=%s url=%s",
+                        matched_keyword,
+                        url,
+                    )
+                vault_root = cfg["vault"]
+                subfolder_used = cfg["subfolder"]
+                routed_inner = False
+
+            logger.info(
+                "hermes_bridge.routed inner=%s matched_keyword=%s url=%s",
+                routed_inner,
+                matched_keyword,
+                url,
+            )
+
             result = write_article(
                 url,
                 dict(context) if context else {},
-                vault_root=cfg["vault"],
-                subfolder=cfg["subfolder"],
+                vault_root=vault_root,
+                subfolder=subfolder_used,
                 summarize=cfg["summarize"],
             )
+            # Only record successful writes; skeleton/error files shouldn't
+            # occupy the 24h dedup slot — let the next forward retry the fetch.
+            if result.status in ("ok", "no_summary"):
+                record_capture(url, result.path)
             logger.info(
                 "hermes_bridge.obsidian_wrote: status=%s path=%s",
                 result.status,
