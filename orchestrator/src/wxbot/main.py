@@ -371,5 +371,74 @@ def refresh_cmd(doc_path: Path, no_summarize: bool, timeout: float) -> None:
     click.echo(f"wrote {result.path}")
 
 
+@cli.command("reply")
+@click.option("--text", required=True, help="Text to send. Use quotes if it contains spaces.")
+@click.option(
+    "--method",
+    type=click.Choice(["clipboard", "adbkeyboard"]),
+    default=None,
+    help="Override config.reply.method. 'clipboard' uses pbcopy + ADB paste; "
+    "'adbkeyboard' uses the ADBKeyBoard IME broadcast (full Unicode).",
+)
+@click.option(
+    "--device",
+    "device_serial",
+    default=None,
+    help="ADB device serial (only needed when multiple devices are attached).",
+)
+@click.pass_context
+def reply_cmd(
+    ctx: click.Context,
+    text: str,
+    method: str | None,
+    device_serial: str | None,
+) -> None:
+    """Send TEXT to whichever WeChat chat is currently open on the phone.
+
+    THIS DOES NOT NAVIGATE TO A CHAT. The user is responsible for opening
+    the right chat first. See docs/REPLY_SETUP.md for setup and limits.
+    """
+    from .reply import ReplyCoords, send_to_current_chat
+
+    config_path: Path = ctx.obj["config_path"]
+    try:
+        config = load_config(config_path)
+    except FileNotFoundError as exc:
+        click.echo(f"error: {exc}", err=True)
+        sys.exit(2)
+    except ValueError as exc:
+        click.echo(f"error: {exc}", err=True)
+        sys.exit(2)
+
+    coords = ReplyCoords(
+        input_field_xy=config.reply.input_field_xy,
+        paste_button_offset=config.reply.paste_button_offset,
+        send_button_xy=config.reply.send_button_xy,
+        gesture_delay_ms=config.reply.gesture_delay_ms,
+    )
+    chosen_method = method or config.reply.method
+
+    click.echo(
+        f"reply: method={chosen_method} chars={len(text)} "
+        f"input_xy={coords.input_field_xy} send_xy={coords.send_button_xy}"
+    )
+    try:
+        asyncio.run(
+            send_to_current_chat(
+                text,
+                method=chosen_method,
+                coords=coords,
+                device_serial=device_serial,
+            )
+        )
+    except ValueError as exc:
+        click.echo(f"error: {exc}", err=True)
+        sys.exit(1)
+    except Exception as exc:  # noqa: BLE001
+        click.echo(f"error: {type(exc).__name__}: {exc}", err=True)
+        sys.exit(1)
+    click.echo("reply: done (verify on the phone — wxbot cannot read send confirmation)")
+
+
 if __name__ == "__main__":
     cli()
