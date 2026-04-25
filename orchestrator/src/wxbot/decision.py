@@ -207,7 +207,52 @@ class DecisionEngine:
             log.debug("decision.unknown_kind", kind=kind)
 
     async def on_notification_posted(self, event: dict[str, Any]) -> None:
-        """Handle a single ``notification.posted`` event."""
+        """Handle a single ``notification.posted`` event.
+
+        When the APK extracted ``data.messages`` from EXTRA_MESSAGES
+        (MessagingStyle), we process each per-message entry independently.
+        That recovers the original N message bodies even when ``data.text``
+        has been coalesced by WeChat into a "[N条]X: latest" summary that
+        already lost the prior N-1 messages.
+
+        When ``messages`` is empty (older APK or apps not using
+        MessagingStyle), we fall back to the single-text path.
+        """
+        data = event.get("data") or {}
+        messages = data.get("messages") or []
+        # `_from_messages_expansion` marker keeps recursion bounded.
+        if messages and not data.get("_from_messages_expansion"):
+            log.debug(
+                "decision.notification_posted.expand_messages",
+                count=len(messages),
+                key=data.get("key"),
+            )
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                virt_text = (msg.get("text") or "").strip()
+                if not virt_text:
+                    continue
+                sender = msg.get("sender")
+                # Re-prefix with sender so the existing _split_sender logic
+                # works unchanged (group notifications normally look like
+                # "Kevin Yan: hello"). If the message body already starts with
+                # the sender, leave it.
+                if sender and not virt_text.startswith(sender):
+                    virt_text = f"{sender}: {virt_text}"
+                virt_data = {
+                    **data,
+                    "text": virt_text,
+                    "messages": [],
+                    "_from_messages_expansion": True,
+                }
+                virt_event = {**event, "data": virt_data}
+                await self._on_notification_posted_single(virt_event)
+            return
+        await self._on_notification_posted_single(event)
+
+    async def _on_notification_posted_single(self, event: dict[str, Any]) -> None:
+        """Inner: process exactly one notification body (post-expansion)."""
         data = event.get("data") or {}
         title = data.get("title") or ""
         text = data.get("text") or ""

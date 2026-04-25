@@ -124,7 +124,11 @@ set -a && source .env && set +a && PYTHONPATH=src .venv/bin/python -m wxbot --co
 1. **mp.weixin 反爬偶发**：某些公众号文章的签名 URL 持续返回 32KB 错误页（看似永久限流单 URL）。检测到后写 `status: pending-manual` 的 skeleton；用 `scripts/refresh_doc.py <md路径>` + 手动复制 canonical 链可闭环。
 2. **图片消息不处理**：通知文本是 `[图片]`，没有 URL 或卡片标题 → 静默跳过。未来要做需要装 OCR (`uv sync` 拉 cv2/easyocr ~1.5GB) + ADB 自动化。
 3. **私聊检测启发式**：靠 `_split_sender` 解析失败判断为私聊。如果联系人名字里含冒号会误判。MVP 可用。
-4. **WeChat 通知合并丢消息**：`dumpsys notification` 只看到最新，但我们走 NotificationListenerService 实时推，所以**不丢**。不要回退到 dumpsys 轮询。
+4. **WeChat 通知合并的两个层次**（2026-04-26 重新评估）：
+   - **Listener 调用层**：每次微信调 `notify()`，NotificationListenerService 都被调一次。这层不丢。**不要回退到 dumpsys 轮询**。
+   - **消息内容层**：当 N 条消息合并到一个 `key` 下，`EXTRA_TEXT` 只保留聚合摘要 `[N条]X: latest...`，前 N-1 条原文丢失。这层**会丢**——除非读 `EXTRA_MESSAGES`（NotificationCompat.MessagingStyle）。
+   - **现状**：APK 端 `NotifyService.kt` 已经抽 `EXTRA_MESSAGES`（2026-04-26 起）；`NotificationPostedData` 加 `messages: List<{text, time_ms, sender}>` 字段；Mac 端 `decision.py` 在 `messages` 非空时逐条展开 trigger。**老 APK 需要重建+重装**才会把 messages 推上来：`./scripts/install_apk.sh`。
+   - **诊断**：`python3 scripts/diagnose_notifications.py` 会扫 inbox.jsonl 报告合并 `[N条]` 的频率和估计丢失数。
 5. **Python 3.14 + subprocess 卡住**：见 obsidian_writer 注释。任何新加的外部命令都用 `shell=True`。
 
 ---

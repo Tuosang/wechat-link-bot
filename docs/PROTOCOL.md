@@ -91,7 +91,11 @@ Sent on every `NotificationListenerService.onNotificationPosted` for the configu
     "channel_id": "message_channel_new_id",
     "category": "msg",
     "number": 5,
-    "extras_keys": ["android.title", "android.text", "android.bigText", ...]
+    "extras_keys": ["android.title", "android.text", "android.bigText", ...],
+    "messages": [
+      { "text": "看看这个", "time_ms": 1777107814000, "sender": "Kevin Yan" },
+      { "text": "https://mp.weixin.qq.com/s/abc", "time_ms": 1777107816000, "sender": "Kevin Yan" }
+    ]
   }
 }
 ```
@@ -99,6 +103,8 @@ Sent on every `NotificationListenerService.onNotificationPosted` for the configu
 Notes:
 - `text` comes from `extras.getString(Notification.EXTRA_TEXT)`. If null, fall back to `bigText`, then `tickerText`.
 - WeChat coalesces multiple messages from the same chat under one `key`. The APK MUST forward EVERY `onNotificationPosted` call (including updates), not just the latest, to avoid the polling-loss problem.
+- `messages` is extracted from `Notification.EXTRA_MESSAGES` (NotificationCompat.MessagingStyle). When non-empty, it preserves each per-message body in the chat thread — even when WeChat coalesces them under one key and `text` only shows the aggregate `[N条]X: latest` summary. Empty array if the source app does not use MessagingStyle. Orchestrator prefers `messages` for trigger expansion when non-empty (each entry becomes its own decision-engine pass).
+- Each entry in `messages`: `text` is required; `time_ms` is the message epoch in ms (may be `null`); `sender` is the display name from the bundled `Person` (`null` for self-sent messages or pre-Person APIs).
 
 ### `notification.removed`
 

@@ -7,6 +7,7 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.yanxu.wxbot.bridge.BridgeApp
 import com.yanxu.wxbot.bridge.net.Frames
+import com.yanxu.wxbot.bridge.net.NotificationMessageData
 import com.yanxu.wxbot.bridge.net.NotificationPostedData
 import com.yanxu.wxbot.bridge.net.NotificationRemovedData
 import com.yanxu.wxbot.bridge.net.Wire
@@ -126,6 +127,13 @@ class NotifyService : NotificationListenerService() {
             extras.keySet()?.toList().orEmpty()
         } catch (_: Throwable) { emptyList() }
 
+        // EXTRA_MESSAGES carries the MessagingStyle history — every message in
+        // the chat thread, not just the latest. Critical for WeChat: when N
+        // messages coalesce under one notification key, EXTRA_TEXT only shows
+        // the aggregate "[N条]..." summary, but EXTRA_MESSAGES preserves all N
+        // original bodies.
+        val messages = extractMessages(extras)
+
         return NotificationPostedData(
             key = sbn.key,
             pkg = sbn.packageName,
@@ -138,7 +146,37 @@ class NotifyService : NotificationListenerService() {
             category = category,
             number = number,
             extrasKeys = extrasKeys,
+            messages = messages,
         )
+    }
+
+    private fun extractMessages(extras: Bundle): List<NotificationMessageData> {
+        // EXTRA_MESSAGES is Bundle[]. Each Bundle has keys "text" / "time" /
+        // "sender" (legacy) or "sender_person" (Person, API 28+). We accept
+        // whichever is present and skip entries with no text.
+        val arr = try {
+            @Suppress("DEPRECATION")
+            extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+        } catch (_: Throwable) { null } ?: return emptyList()
+        if (arr.isEmpty()) return emptyList()
+        val out = ArrayList<NotificationMessageData>(arr.size)
+        for (item in arr) {
+            val b = item as? Bundle ?: continue
+            val text = b.getCharSequence("text")?.toString() ?: continue
+            if (text.isBlank()) continue
+            val timeMs = if (b.containsKey("time")) b.getLong("time") else null
+            // Pre-Person era: "sender" is a CharSequence. Person era: the
+            // reflective form is harder; we fall back to the bundle's
+            // "sender_person" → name extra if available.
+            val senderLegacy = b.getCharSequence("sender")?.toString()
+            val senderPerson = try {
+                val personBundle = b.getBundle("sender_person")
+                personBundle?.getCharSequence("name")?.toString()
+            } catch (_: Throwable) { null }
+            val sender = senderLegacy ?: senderPerson
+            out += NotificationMessageData(text = text, timeMs = timeMs, sender = sender)
+        }
+        return out
     }
 
     override fun onDestroy() {

@@ -77,6 +77,19 @@ data class NotificationPostedData(
     @SerialName("category") val category: String? = null,
     @EncodeDefault @SerialName("number") val number: Int = 0,
     @SerialName("extras_keys") val extrasKeys: List<String> = emptyList(),
+    // Per-message history extracted from EXTRA_MESSAGES (NotificationCompat.MessagingStyle).
+    // Empty when the source app doesn't use MessagingStyle, in which case `text` is the
+    // only signal — and may be a coalesced "[N条]..." summary that has already lost the
+    // original per-message text. Orchestrator prefers `messages` when non-empty.
+    @SerialName("messages") val messages: List<NotificationMessageData> = emptyList(),
+)
+
+/** One entry from `Notification.EXTRA_MESSAGES` (MessagingStyle). */
+@Serializable
+data class NotificationMessageData(
+    @SerialName("text") val text: String,
+    @SerialName("time_ms") val timeMs: Long? = null,
+    @SerialName("sender") val sender: String? = null,
 )
 
 @Serializable
