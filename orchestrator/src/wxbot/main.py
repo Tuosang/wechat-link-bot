@@ -371,5 +371,147 @@ def refresh_cmd(doc_path: Path, no_summarize: bool, timeout: float) -> None:
     click.echo(f"wrote {result.path}")
 
 
+@cli.command("refresh-all-pending")
+@click.argument(
+    "vault_root",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    required=False,
+)
+@click.option(
+    "--no-summarize",
+    is_flag=True,
+    help="Skip the Opus summarization step (just re-fetch and re-render).",
+)
+@click.option(
+    "--timeout",
+    type=float,
+    default=120.0,
+    show_default=True,
+    help="curl fetch timeout in seconds, per doc.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="List candidate files without actually re-fetching.",
+)
+@click.pass_context
+def refresh_all_pending_cmd(
+    ctx: click.Context,
+    vault_root: Path | None,
+    no_summarize: bool,
+    timeout: float,
+    dry_run: bool,
+) -> None:
+    """Scan the vault for all `status: pending-manual` docs and refresh each.
+
+    Useful after a mp.weixin throttling burst leaves several skeletons. If
+    the user has manually pasted fresh permalinks into the `source:` fields,
+    this iterates through every pending-manual doc and runs the same pipeline
+    as `wxbot refresh`, so the whole batch gets summaries in one shot.
+
+    Without VAULT_ROOT, falls back to the obsidian vault from the active
+    config (config.yaml under `hermes.obsidian_vault`).
+
+    Counts and prints success / pending-manual / error per file at the end.
+    """
+    from .obsidian_writer import refresh_article
+
+    if vault_root is None:
+        # Fall back to config so users don't have to remember the path.
+        config_path: Path = ctx.obj.get("config_path") if ctx.obj else Path(
+            "./config.yaml"
+        )
+        try:
+            config = load_config(config_path)
+        except (FileNotFoundError, ValueError) as exc:
+            click.echo(f"error: cannot load config to find vault: {exc}", err=True)
+            sys.exit(2)
+        vault_from_cfg = config.hermes.obsidian_vault
+        if vault_from_cfg is None:
+            click.echo(
+                "error: no VAULT_ROOT given and config has no hermes.obsidian_vault",
+                err=True,
+            )
+            sys.exit(2)
+        vault_root = Path(vault_from_cfg).expanduser()
+        click.echo(f"using vault from config: {vault_root}")
+
+    vault_root = vault_root.expanduser().resolve()
+    if not vault_root.exists():
+        click.echo(f"error: vault not found: {vault_root}", err=True)
+        sys.exit(2)
+
+    # Find all .md files whose frontmatter contains 'status: pending-manual'.
+    # We do a cheap text match rather than full YAML parse — frontmatter is
+    # the first thing in the file, and `status: pending-manual` is unique
+    # enough that false positives are negligible.
+    candidates: list[Path] = []
+    for path in sorted(vault_root.rglob("*.md")):
+        try:
+            head = path.read_text(encoding="utf-8", errors="replace")[:4096]
+        except OSError:
+            continue
+        if "status: pending-manual" in head:
+            candidates.append(path)
+
+    if not candidates:
+        click.echo(f"no pending-manual docs under {vault_root}")
+        return
+
+    click.echo(f"found {len(candidates)} pending-manual doc(s) under {vault_root}:")
+    for path in candidates:
+        click.echo(f"  - {path.relative_to(vault_root)}")
+
+    if dry_run:
+        click.echo("(dry-run, exiting)")
+        return
+
+    ok_count = 0
+    still_throttled: list[tuple[Path, str]] = []
+    other_errors: list[tuple[Path, str]] = []
+
+    for path in candidates:
+        click.echo("")
+        click.echo(f"refreshing: {path.relative_to(vault_root)}")
+        try:
+            result = refresh_article(
+                path,
+                summarize=not no_summarize,
+                timeout=timeout,
+            )
+        except RuntimeError as exc:
+            # mp.weixin still throttling — most common case. Skip and
+            # report at the end so user knows which URLs need manual swap.
+            click.echo(f"  still throttled: {exc}")
+            still_throttled.append((path, str(exc)))
+            continue
+        except (ValueError, Exception) as exc:  # noqa: BLE001
+            click.echo(f"  error: {type(exc).__name__}: {exc}")
+            other_errors.append((path, f"{type(exc).__name__}: {exc}"))
+            continue
+        click.echo(f"  -> status={result.status} title={result.title!r}")
+        if result.summary:
+            click.echo(f"     summary: {len(result.summary)} chars")
+        ok_count += 1
+
+    click.echo("")
+    click.echo("=" * 60)
+    click.echo(
+        f"summary: {ok_count} ok, "
+        f"{len(still_throttled)} still throttled, "
+        f"{len(other_errors)} errored"
+    )
+    if still_throttled:
+        click.echo("")
+        click.echo("still pending-manual (paste a fresh canonical permalink and re-run):")
+        for path, _ in still_throttled:
+            click.echo(f"  - {path}")
+    if other_errors:
+        click.echo("")
+        click.echo("errored:")
+        for path, err in other_errors:
+            click.echo(f"  - {path}: {err}")
+
+
 if __name__ == "__main__":
     cli()
