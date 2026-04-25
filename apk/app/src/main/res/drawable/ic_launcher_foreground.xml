@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Simple "W" glyph centered in the safe zone (24dp safe zone on 108dp canvas). -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M30,40 L40,72 L48,52 L54,52 L62,72 L72,40 L66,40 L60,62 L54,46 L48,46 L42,62 L36,40 Z" />
+</vector>

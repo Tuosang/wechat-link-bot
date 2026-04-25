@@ -1,0 +1,41 @@
+# ===== Secrets / runtime config =====
+# Anthropic credentials live in orchestrator/.env (already gitignored there)
+# but pin again at root for belt-and-suspenders.
+**/.env
+!**/.env.example
+**/config.yaml
+!**/config.example.yaml
+
+# ===== Session archive (for personal reference, big binary blob) =====
+.archive/
+
+# ===== Python =====
+**/.venv/
+**/venv/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.ruff_cache/
+**/.mypy_cache/
+**/uv.lock
+
+# ===== Android / Gradle =====
+apk/build/
+apk/.gradle/
+apk/app/build/
+apk/local.properties
+apk/captures/
+apk/.cxx/
+*.apk
+!apk/app/build/outputs/apk/debug/*.apk
+
+# ===== Editor / OS =====
+.vscode/
+.idea/
+.DS_Store
+*.iml
+
+# ===== Runtime artifacts =====
+*.log
+logs/
+screencaps/

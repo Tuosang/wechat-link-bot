@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Compose owns its own theming; the activity just needs an actionbar-less,
+         edge-to-edge friendly base theme. We extend the platform Material theme. -->
+    <style name="Theme.WxBotBridge" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:statusBarColor">@android:color/white</item>
+    </style>
+</resources>

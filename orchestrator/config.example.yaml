@@ -1,0 +1,48 @@
+# wxbot orchestrator configuration
+# Copy this file to `config.yaml` and edit. `config.yaml` is gitignored.
+
+# Pre-shared secret. Must match the token configured in the companion APK.
+# Generate something random, e.g. `openssl rand -hex 24`.
+auth_token: "set-this-to-something-random"
+
+# Notification.title values that should be processed. Exact-match against the
+# Android notification title (which, for WeChat, is the chat/group name).
+target_groups:
+  - "Bro，AI is coming"
+  - "Group B"
+
+# If any of these substrings appears in the notification text, the message is
+# treated as @-mentioning the operator. The match is case-sensitive on the raw
+# notification body.
+my_names:
+  - "Bot"
+  - "Kevin"
+  - "凯文"
+
+# WebSocket server. The APK connects to ws://<host>:<port>/.
+# Bind 0.0.0.0 to accept LAN connections from the phone.
+server:
+  host: "0.0.0.0"
+  port: 9876
+
+# Vision pipeline (consumed by the parallel vision agent).
+vision:
+  ocr_lang:
+    - "ch_sim"
+    - "en"
+
+# Hermes downstream-agent bridge.
+hermes:
+  # JSONL audit log (always written).
+  inbox_path: "~/Documents/wxbot-inbox"
+
+  # Optional: when set, every captured mp.weixin.qq.com URL is fetched and
+  # rendered as a structured Markdown file under <obsidian_vault>/<obsidian_subfolder>/.
+  # Leave commented out to disable.
+  # obsidian_vault: "~/Workspaces/X_Lab_Library"
+  # obsidian_subfolder: "01-收件箱"
+
+  # Whether to call the Anthropic API to summarize each article. Requires the
+  # `anthropic` Python SDK installed AND the ANTHROPIC_API_KEY env var set.
+  # Falls back to "no summary" gracefully when either is missing.
+  summarize: true

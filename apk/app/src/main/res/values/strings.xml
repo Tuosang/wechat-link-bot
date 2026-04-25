@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">wxbot bridge</string>
+    <string name="notification_listener_label">wxbot bridge notification listener</string>
+
+    <!-- Settings screen -->
+    <string name="title_settings">wxbot bridge</string>
+    <string name="label_host">Server host</string>
+    <string name="label_port">Server port</string>
+    <string name="label_token">Auth token</string>
+    <string name="label_packages">Watched packages (comma-separated)</string>
+    <string name="hint_host">192.168.1.10</string>
+    <string name="hint_port">9876</string>
+    <string name="hint_token">shared-secret-string</string>
+    <string name="hint_packages">com.tencent.mm</string>
+
+    <string name="action_save">Save</string>
+    <string name="action_start">Start bridge</string>
+    <string name="action_stop">Stop bridge</string>
+    <string name="action_open_notification_access">Open Notification Access settings</string>
+    <string name="action_request_post_notifications">Grant POST_NOTIFICATIONS</string>
+
+    <string name="status_label">Status:</string>
+    <string name="status_idle">Idle</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="status_failed">Failed</string>
+    <string name="status_authed">Authenticated</string>
+    <string name="status_auth_failed">Auth failed</string>
+
+    <string name="hint_listener_disabled">Notification access is NOT granted — the listener service cannot read notifications.</string>
+    <string name="hint_listener_enabled">Notification access granted.</string>
+
+    <!-- Foreground service -->
+    <string name="fg_channel_name">wxbot bridge</string>
+    <string name="fg_channel_desc">Persistent connection to the orchestrator on your Mac.</string>
+    <string name="fg_title">wxbot bridge</string>
+</resources>
