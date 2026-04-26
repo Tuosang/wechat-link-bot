@@ -89,11 +89,12 @@ def _make_trigger_handler(
         """
         if not auto_reply_cfg or not auto_reply_cfg.enabled:
             return
-        if result is None or getattr(result, "article", None) is None:
+        if result is None:
+            # Dedup hit / non-writable URL / Obsidian disabled. Skip.
             return
-        if result.status not in ("ok", "no_summary"):
-            # Skeleton / error doc — nothing meaningful to summarise yet.
-            return
+        # Both happy path (article present, real Opus summary) and the
+        # mp.weixin-throttled skeleton path (article=None, status=error)
+        # flow through; auto_reply itself decides which text to send.
         raw_data = raw_event.get("data", {}) if isinstance(raw_event, dict) else {}
         notification_key = raw_data.get("key")
         from .auto_reply import auto_reply_after_dispatch

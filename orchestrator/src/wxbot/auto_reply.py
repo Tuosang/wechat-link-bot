@@ -45,7 +45,83 @@ from .ws_server import NotConnectedError, RpcError, WsServer
 # blocks the auto-reply pipeline pointlessly.
 _OPEN_CHAT_TIMEOUT_S = 3.0
 
+# How long to wait for ChattingMainUI to become the focused window after
+# open_chat. WeChat's ChattingMainUI is killed immediately by Android 13
+# BAL when the screen is off / WeChat is backgrounded — we only proceed
+# once focus actually transfers, so taps land in the input field.
+_CHAT_FOCUS_TIMEOUT_S = 5.0
+
 log = structlog.get_logger(__name__)
+
+
+async def _ensure_chat_active(adb: AdbDriver) -> tuple[bool, str]:
+    """Verify the device is in a state where injecting taps + text into
+    WeChat will actually land in the right place.
+
+    Returns ``(ok, reason)``. ``ok=False`` reasons we can't recover from:
+      - screen is locked (Bouncer/PIN keyguard) — taps would hit PIN keypad
+      - main display is OFF and we couldn't wake it (Z Flip5 folded etc.)
+      - ChattingMainUI never gained focus after open_chat
+        (Android 13 BAL killed the launch)
+    """
+    # 1. Wake the screen if dozing.
+    try:
+        await adb.shell(["input", "keyevent", "KEYCODE_WAKEUP"])
+    except Exception as exc:  # noqa: BLE001
+        return (False, f"wake failed: {exc}")
+    await asyncio.sleep(0.4)
+
+    # 2. Reject if locked. mFocusedWindow=Bouncer means PIN screen is up.
+    try:
+        wnd = await adb.shell(["dumpsys", "window"])
+    except Exception as exc:  # noqa: BLE001
+        return (False, f"dumpsys window failed: {exc}")
+    if "mFocusedWindow=" in wnd and "Bouncer" in wnd:
+        # Only reject if Bouncer is the *focused* window (not just listed
+        # somewhere in the dump).
+        for line in wnd.splitlines():
+            if "mFocusedWindow=" in line and "Bouncer" in line:
+                return (False, "screen locked (Bouncer); user must unlock")
+
+    # 3. Reject if no display is ON.
+    try:
+        disp = await adb.shell(["dumpsys", "display"])
+    except Exception as exc:  # noqa: BLE001
+        return (False, f"dumpsys display failed: {exc}")
+    if "mState=ON" not in disp:
+        return (False, "no display in ON state (folded? screen off?)")
+
+    # 4. Wait for ChattingMainUI focus.
+    deadline = asyncio.get_event_loop().time() + _CHAT_FOCUS_TIMEOUT_S
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            wnd = await adb.shell(["dumpsys", "window"])
+        except Exception:  # noqa: BLE001
+            await asyncio.sleep(0.4)
+            continue
+        for line in wnd.splitlines():
+            if "mFocusedWindow=" in line and "ChattingMainUI" in line:
+                return (True, "ok")
+        await asyncio.sleep(0.4)
+    return (False, "ChattingMainUI never gained focus (likely BAL-killed)")
+
+
+def _fallback_reply_text(
+    *, title: str | None, vault_label: str
+) -> str | None:
+    """Compose a short fallback reply when we have no parsed article body
+    (mp.weixin throttling produced a skeleton). Returns ``None`` if we
+    don't even have a usable title to reference.
+    """
+    title = (title or "").strip()
+    if not title:
+        return None
+    # Trim very long titles for chat readability.
+    short_title = title[:40] + "…" if len(title) > 40 else title
+    return (
+        f"已捕到《{short_title}》卡片，但 mp.weixin 限流抓不到正文，"
+        f"等会儿手动 refresh 一下。已登记到 {vault_label}"
+    )
 
 
 def _resolve_chat_label(context: dict[str, Any]) -> tuple[str, str]:
@@ -116,9 +192,6 @@ async def auto_reply_after_dispatch(
     if not allow:
         log.debug("auto_reply.skip", reason=reason)
         return
-    if article is None:
-        log.info("auto_reply.skip_no_article")
-        return
     if not notification_key:
         log.info("auto_reply.skip_no_notification_key")
         return
@@ -126,32 +199,43 @@ async def auto_reply_after_dispatch(
     chat_type, chat_label = _resolve_chat_label(context)
     sender = (context.get("sender") or "").strip() or None
 
-    prompt_template = _read_prompt_template(
-        auto_reply_cfg.prompt_path, config_dir=config_dir
-    )
-    if not prompt_template:
-        log.warning("auto_reply.no_prompt_template")
-        return
-
-    # 1. Generate short summary via Opus (separate call; uses its own prompt).
-    try:
-        short = summarize_for_reply(
-            article,
-            chat_type=chat_type,
-            chat_label=chat_label,
-            sender=sender,
-            prompt_template=prompt_template,
+    # Compose the reply text. Two paths:
+    #   - article available → Opus summary + "已收录到 X Lab 知识库 ✓"
+    #   - article missing (mp.weixin throttled, status=error) → fallback
+    #     using context.title so the user sees in-chat that we caught it
+    #     even though the body is pending-manual.
+    final_text: str | None
+    if article is not None:
+        prompt_template = _read_prompt_template(
+            auto_reply_cfg.prompt_path, config_dir=config_dir
         )
-    except Exception as exc:  # noqa: BLE001
-        log.warning("auto_reply.summarize_failed", error=str(exc))
-        return
-    if not short:
-        log.info("auto_reply.empty_summary")
-        return
-
-    # 2. Compose final reply text. Code owns the trailing knowledge-base note
-    #    so prompts can't accidentally shadow / disable it.
-    final_text = f"{short}，已收录到 {auto_reply_cfg.vault_label} ✓"
+        if not prompt_template:
+            log.warning("auto_reply.no_prompt_template")
+            return
+        try:
+            short = summarize_for_reply(
+                article,
+                chat_type=chat_type,
+                chat_label=chat_label,
+                sender=sender,
+                prompt_template=prompt_template,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("auto_reply.summarize_failed", error=str(exc))
+            return
+        if not short:
+            log.info("auto_reply.empty_summary")
+            return
+        final_text = f"{short}，已收录到 {auto_reply_cfg.vault_label} ✓"
+    else:
+        title = (context.get("title") or "").strip() or None
+        final_text = _fallback_reply_text(
+            title=title, vault_label=auto_reply_cfg.vault_label
+        )
+        if not final_text:
+            log.info("auto_reply.skip_no_article_no_title")
+            return
+        log.info("auto_reply.using_fallback_text", chars=len(final_text))
 
     # 3. Drive open_chat to focus the original thread. Two failure modes:
     #    - Explicit RpcError (key_not_found / pending_intent_canceled): the
@@ -179,8 +263,27 @@ async def auto_reply_after_dispatch(
         log.warning("auto_reply.open_chat_failed", error=str(exc) or type(exc).__name__)
         return
 
-    # 4. Settle delay.
+    # 4. Settle delay so ChattingMainUI has time to come to focus.
     await asyncio.sleep(auto_reply_cfg.delay_after_open_chat_ms / 1000.0)
+
+    # 4b. CRITICAL: verify the focus actually transferred to ChattingMainUI
+    #     before we inject taps + text. Skipping this check is the bug that
+    #     made earlier auto-replies look-like-success in logs but never
+    #     actually land in chat (taps go to NotificationShade / launcher,
+    #     ADBKeyBoard inject silently drops, send tap hits nothing).
+    ok, why = await _ensure_chat_active(adb)
+    if not ok:
+        log.warning(
+            "auto_reply.chat_not_active",
+            reason=why,
+            text_dropped=final_text[:60] + ("..." if len(final_text) > 60 else ""),
+            hint=(
+                "BAL killed the foreground transition or screen is locked. "
+                "Re-test by unlocking the phone, opening the chat, and "
+                "manually running `python -m wxbot reply --text \"...\"`."
+            ),
+        )
+        return
 
     # 5. Send via reply.send_to_current_chat.
     coords = ReplyCoords(
