@@ -19,6 +19,7 @@ import com.yanxu.wxbot.bridge.net.Frames
 import com.yanxu.wxbot.bridge.net.GetClipboardResponseData
 import com.yanxu.wxbot.bridge.net.HelloData
 import com.yanxu.wxbot.bridge.net.PingResponseData
+import com.yanxu.wxbot.bridge.net.SendTextToChatResponseData
 import com.yanxu.wxbot.bridge.net.Wire
 import com.yanxu.wxbot.bridge.net.WsClient
 import com.yanxu.wxbot.bridge.store.PendingIntentCache
@@ -293,6 +294,7 @@ class BridgeService : LifecycleService() {
                     "ping" -> respondPing(frame.id)
                     "get_clipboard" -> respondGetClipboard(frame.id)
                     "open_chat" -> respondOpenChat(frame.id, frame.args)
+                    "send_text_to_chat" -> respondSendTextToChat(frame.id, frame.args)
                     else -> respondError(frame.id, "internal", "unknown cmd: ${frame.cmd}")
                 }
             }
@@ -405,6 +407,132 @@ class BridgeService : LifecycleService() {
                     id = id,
                     ok = false,
                     error = Frames.errorObject("internal", t.message ?: "send failed"),
+                ).toString()
+            )
+        }
+    }
+
+    /**
+     * Handler for `send_text_to_chat`: open the cached chat (same as
+     * respondOpenChat) and then ask WxbotAccessibilityService to inject the
+     * reply text and tap send. Runs on workScope because the AccessibilityService
+     * call needs to happen after a settle delay for ChattingMainUI to render.
+     *
+     * Failure modes (each maps to a distinct error code so the orchestrator
+     * can give the user actionable hints):
+     *   - `internal`             missing args.key / args.text
+     *   - `key_not_found`        no PendingIntent cached for that key
+     *   - `pending_intent_canceled`  PI cached but the source app canceled it
+     *   - `accessibility_not_enabled` user hasn't granted accessibility access
+     *   - `node_not_found`       a11y service ran but couldn't locate input
+     *                            field or send button (screen off, layout
+     *                            change, foreign-locale label, etc.)
+     */
+    private fun respondSendTextToChat(id: String, args: JsonObject?) {
+        val key = args?.get("key")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+        val text = args?.get("text")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+        if (key.isNullOrEmpty()) {
+            sendNow(
+                Frames.response(
+                    id = id,
+                    ok = false,
+                    error = Frames.errorObject("internal", "missing args.key"),
+                ).toString()
+            )
+            return
+        }
+        if (text.isNullOrEmpty()) {
+            sendNow(
+                Frames.response(
+                    id = id,
+                    ok = false,
+                    error = Frames.errorObject("internal", "missing args.text"),
+                ).toString()
+            )
+            return
+        }
+        val pi: PendingIntent? = PendingIntentCache.get(key)
+        if (pi == null) {
+            sendNow(
+                Frames.response(
+                    id = id,
+                    ok = false,
+                    error = Frames.errorObject("key_not_found", "no PendingIntent cached for $key"),
+                ).toString()
+            )
+            return
+        }
+
+        // 1. Fire the PendingIntent inline. Same pattern as respondOpenChat;
+        //    do NOT call respondOpenChat here because it sends its own
+        //    response frame (and we own this id).
+        try {
+            val fillIn = Intent().apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+            pi.send(this@BridgeService, 0, fillIn)
+        } catch (e: PendingIntent.CanceledException) {
+            PendingIntentCache.remove(key)
+            sendNow(
+                Frames.response(
+                    id = id,
+                    ok = false,
+                    error = Frames.errorObject("pending_intent_canceled", e.message ?: "canceled"),
+                ).toString()
+            )
+            return
+        } catch (t: Throwable) {
+            sendNow(
+                Frames.response(
+                    id = id,
+                    ok = false,
+                    error = Frames.errorObject("internal", t.message ?: "send failed"),
+                ).toString()
+            )
+            return
+        }
+
+        // 2. After a settle delay (let ChattingMainUI render and the
+        //    AccessibilityNodeInfo tree populate), drive the a11y action.
+        //    Done in a coroutine so we don't block the receiver loop.
+        workScope.launch {
+            kotlinx.coroutines.delay(SEND_TEXT_SETTLE_MS)
+            val svc = WxbotAccessibilityService.instance
+            if (svc == null) {
+                sendNow(
+                    Frames.response(
+                        id = id,
+                        ok = false,
+                        error = Frames.errorObject(
+                            "accessibility_not_enabled",
+                            "WxbotAccessibilityService not bound — enable in Settings > Accessibility > wxbot",
+                        ),
+                    ).toString()
+                )
+                return@launch
+            }
+            val ok = try {
+                svc.sendTextToCurrentChat(text)
+            } catch (t: Throwable) {
+                Log.w(TAG, "sendTextToCurrentChat threw: ${t.message}")
+                false
+            }
+            if (!ok) {
+                sendNow(
+                    Frames.response(
+                        id = id,
+                        ok = false,
+                        error = Frames.errorObject(
+                            "node_not_found",
+                            "input field or send button not located (screen off, layout change, or foreign locale)",
+                        ),
+                    ).toString()
+                )
+                return@launch
+            }
+            sendNow(
+                Frames.response(
+                    id = id,
+                    ok = true,
+                    data = Wire.toElement(SendTextToChatResponseData(ok = true)),
                 ).toString()
             )
         }
@@ -534,6 +662,14 @@ class BridgeService : LifecycleService() {
     companion object {
         private const val TAG = "BridgeService"
         private const val FG_NOTIFICATION_ID = 0xB1D
+
+        // Time to wait between firing the PendingIntent and asking the
+        // AccessibilityService to grab rootInActiveWindow. Empirically
+        // ChattingMainUI takes 800-1200 ms to render its input pane on
+        // a Z Flip5; 1100 ms is a conservative middle that also accounts for
+        // the cold-start case where WeChat itself wasn't already running.
+        // Keep this less than the Mac-side request timeout (default 15s).
+        private const val SEND_TEXT_SETTLE_MS = 1100L
         const val ACTION_ENQUEUE = "com.yanxu.wxbot.bridge.action.ENQUEUE"
         const val ACTION_STOP = "com.yanxu.wxbot.bridge.action.STOP"
         const val EXTRA_FRAME = "frame"

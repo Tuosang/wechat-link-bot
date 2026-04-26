@@ -36,4 +36,7 @@
     <string name="fg_channel_name">wxbot bridge</string>
     <string name="fg_channel_desc">Persistent connection to the orchestrator on your Mac.</string>
     <string name="fg_title">wxbot bridge</string>
+
+    <!-- AccessibilityService description shown on the system accessibility settings page. -->
+    <string name="wxbot_accessibility_description">允许 wxbot 在 WeChat 聊天中读取当前页面节点并代发文字，用于在屏幕暗时绕过后台启动限制完成自动回复。仅作用于 com.tencent.mm。</string>
 </resources>

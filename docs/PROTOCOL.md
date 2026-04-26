@@ -201,6 +201,87 @@ Response on failure:
 }
 ```
 
+### `send_text_to_chat`
+
+Combo of `open_chat` + automated text injection + send-button tap, executed
+entirely on the APK via the `WxbotAccessibilityService`. Bypasses Android 13
+BAL kills of `PendingIntent`-launched Activities when the screen is dim,
+because the AccessibilityService operates on the live AccessibilityNodeInfo
+tree without needing the launched app to take focus.
+
+```json
+{
+  "id": "...",
+  "type": "request",
+  "cmd": "send_text_to_chat",
+  "ts_ms": 1777107816232,
+  "args": {
+    "key": "0|com.tencent.mm|-1314398918|null|10360",
+    "text": "已收录到 X Lab 知识库 ✓"
+  }
+}
+```
+
+Behavior on the APK side (in this exact order):
+
+1. Look up `args.key` in the `PendingIntentCache`. Reply with
+   `key_not_found` if missing.
+2. Fire the cached PendingIntent (`pi.send(ctx, 0, fillIn)` — same as
+   `open_chat`). Reply with `pending_intent_canceled` if the PI raised
+   `CanceledException`.
+3. Wait ~1.1 s for ChattingMainUI to render its input pane.
+4. Look up `WxbotAccessibilityService.instance`. If null (the user has
+   not granted Accessibility access in Settings), reply with
+   `accessibility_not_enabled`.
+5. Call `service.sendTextToCurrentChat(args.text)`, which BFS-walks
+   `rootInActiveWindow` for an editable `EditText`, performs
+   `ACTION_SET_TEXT`, then BFS-walks again for a clickable node whose
+   `text` or `contentDescription` matches `"发送"` (or `"Send"` for
+   non-zh-CN locales) and performs `ACTION_CLICK`.
+6. On success reply `ok=true` with `data: { ok: true }`. On any node
+   lookup or action failure reply with `node_not_found`.
+
+Response on success:
+
+```json
+{
+  "id": "...",
+  "type": "response",
+  "ok": true,
+  "ts_ms": 1777107816300,
+  "data": { "ok": true }
+}
+```
+
+Response on failure:
+
+```json
+{
+  "id": "...",
+  "type": "response",
+  "ok": false,
+  "error": {
+    "code": "accessibility_not_enabled" | "node_not_found" |
+            "key_not_found" | "pending_intent_canceled",
+    "message": "..."
+  }
+}
+```
+
+Limits (also documented in `docs/REPLY_DESIGN.md`):
+
+- The screen must be ON. `rootInActiveWindow` returns null when the panel
+  is asleep / folded; that surfaces as `node_not_found`. scrcpy holding
+  a wake-lock remains the workaround until we add a `setShowWhenLocked`
+  + keyguard-dismiss pre-step.
+- The send-button match relies on the visible label. Default WeChat
+  (`zh-CN`) is `"发送"`; we accept `"Send"` as a fallback. Other locales
+  will need additional candidates.
+- WeChat doesn't expose stable view-id-resource-names for the chat input,
+  so we identify it by `isEditable` + `EditText` className. A WeChat
+  redesign that swaps the EditText for a custom view without forwarding
+  `isEditable` will require a selector update.
+
 ### `get_clipboard`
 
 Returns the current clipboard text. May return `null` data if clipboard is empty or non-text.
@@ -237,6 +318,8 @@ Response:
 | `key_not_found` | open_chat key not in PendingIntent cache |
 | `pending_intent_canceled` | the cached PendingIntent was canceled by the source app |
 | `clipboard_empty` | clipboard has no text |
+| `accessibility_not_enabled` | send_text_to_chat: WxbotAccessibilityService not bound (user must grant Accessibility access) |
+| `node_not_found` | send_text_to_chat: input field or send button not located in active window (screen off / layout / locale) |
 | `internal` | unhandled exception on APK side |
 
 ---

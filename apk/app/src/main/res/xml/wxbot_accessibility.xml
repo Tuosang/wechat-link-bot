@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  AccessibilityService config for wxbot.
+
+  Why this exists: the existing reply pipelines (clipboard / ADBKeyBoard) all
+  require ChattingMainUI to be in the foreground (focused window). Android 13's
+  Background Activity Launch (BAL) restrictions kill the Activity that
+  PendingIntent.send() opens within ~23 ms when the screen is dim or the user
+  isn't actively interacting with the device, so taps land on the home screen
+  / launcher / nothing. AccessibilityServices generally bypass BAL because
+  they operate on the live AccessibilityNodeInfo tree without needing focus
+  transfer to the calling app.
+
+  Limits:
+   - We only retrieve window content for com.tencent.mm.
+   - "feedbackGeneric" + 100 ms notificationTimeout because we don't actually
+     react to events; we use the active-query model (rootInActiveWindow on
+     demand). A short timeout still satisfies the framework requirements.
+   - flagRetrieveInteractiveWindows lets us inspect the WeChat input pane
+     even when it is rendered in a sub-window.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows"
+    android:canRetrieveWindowContent="true"
+    android:packageNames="com.tencent.mm"
+    android:notificationTimeout="100"
+    android:description="@string/wxbot_accessibility_description" />

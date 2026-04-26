@@ -59,5 +59,21 @@
                 android:value="conversations|alerting" />
         </service>
 
+        <!-- AccessibilityService used as a third reply channel that bypasses
+             Android 13 BAL killing PendingIntent-launched Activities when the
+             screen is dim. User must enable in
+             Settings > Accessibility > Installed services > wxbot. -->
+        <service
+            android:name=".svc.WxbotAccessibilityService"
+            android:exported="false"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/wxbot_accessibility" />
+        </service>
+
     </application>
 </manifest>

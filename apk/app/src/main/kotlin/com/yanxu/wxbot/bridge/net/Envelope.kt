@@ -114,6 +114,31 @@ data class PingResponseData(
     @SerialName("uptime_ms") val uptimeMs: Long,
 )
 
+/**
+ * Args for `send_text_to_chat` request. Two-step combo: first the APK fires
+ * the cached PendingIntent for [key] (same as `open_chat`) to focus
+ * ChattingMainUI, then it asks the WxbotAccessibilityService to inject [text]
+ * and tap the send button. Bypasses ADB's BAL problem because the a11y
+ * service operates on the live node tree without needing to be the
+ * focused app.
+ */
+@Serializable
+data class SendTextToChatArgs(
+    @SerialName("key") val key: String,
+    @SerialName("text") val text: String,
+)
+
+/**
+ * Response data for `send_text_to_chat`. Currently empty on success; failures
+ * are reported via the standard error envelope with codes
+ * `accessibility_not_enabled` / `node_not_found` / `key_not_found` /
+ * `pending_intent_canceled`.
+ */
+@Serializable
+data class SendTextToChatResponseData(
+    @SerialName("ok") val ok: Boolean = true,
+)
+
 /* ------------------------------------------------------------------ */
 /* Inbound (Mac -> APK) parsed forms.                                 */
 /* ------------------------------------------------------------------ */
