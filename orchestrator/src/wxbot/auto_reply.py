@@ -16,6 +16,14 @@ the trigger handler can opt-in to *speak back* into the originating chat:
 The whole pipeline is best-effort: any exception is caught and logged
 without affecting the audit-log path or the markdown write that already
 happened. ``auto_reply.enabled=False`` short-circuits before any work.
+
+About open_chat timeouts: the APK's WsClient.sendText() can drop response
+frames silently (e.g. when OkHttp's send buffer is briefly contended after
+a notification burst), so the orchestrator may never see the ok=true ack
+even though PendingIntent.send() succeeded device-side. Step 3 therefore
+uses a short timeout and treats *timeout / not-connected* as "probably
+fired, proceed", but treats explicit RpcError (key_not_found,
+pending_intent_canceled) as fatal and bails out of the reply.
 """
 
 from __future__ import annotations
@@ -30,7 +38,12 @@ from .adb import AdbDriver
 from .config import AutoReplyConfig, ReplyConfig
 from .obsidian_writer import ParsedArticle, summarize_for_reply
 from .reply import ReplyCoords, send_to_current_chat
-from .ws_server import WsServer
+from .ws_server import NotConnectedError, RpcError, WsServer
+
+# Short timeout for open_chat — the APK's silent-drop behaviour means we
+# can't trust the absence of an ack as failure. Anything longer than ~3s
+# blocks the auto-reply pipeline pointlessly.
+_OPEN_CHAT_TIMEOUT_S = 3.0
 
 log = structlog.get_logger(__name__)
 
@@ -140,11 +153,30 @@ async def auto_reply_after_dispatch(
     #    so prompts can't accidentally shadow / disable it.
     final_text = f"{short}，已收录到 {auto_reply_cfg.vault_label} ✓"
 
-    # 3. Drive open_chat to focus the original thread.
+    # 3. Drive open_chat to focus the original thread. Two failure modes:
+    #    - Explicit RpcError (key_not_found / pending_intent_canceled): the
+    #      APK *did* reply, the PendingIntent really is gone — bail.
+    #    - TimeoutError / NotConnectedError: ack lost in transit, but
+    #      device-side PendingIntent.send() probably fired. Proceed.
     try:
-        await server.send_request("open_chat", {"key": notification_key})
+        await server.send_request(
+            "open_chat", {"key": notification_key}, timeout=_OPEN_CHAT_TIMEOUT_S
+        )
+    except RpcError as exc:
+        log.warning(
+            "auto_reply.open_chat_rejected", code=exc.code, message=exc.message
+        )
+        return
+    except (asyncio.TimeoutError, NotConnectedError):
+        log.info(
+            "auto_reply.open_chat_no_ack_proceeding",
+            note=(
+                "no response within timeout; PendingIntent likely fired on device "
+                "(APK's WsClient.sendText silently drops on contended buffers)"
+            ),
+        )
     except Exception as exc:  # noqa: BLE001
-        log.warning("auto_reply.open_chat_failed", error=str(exc))
+        log.warning("auto_reply.open_chat_failed", error=str(exc) or type(exc).__name__)
         return
 
     # 4. Settle delay.
