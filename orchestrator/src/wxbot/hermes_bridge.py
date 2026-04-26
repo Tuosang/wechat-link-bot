@@ -103,14 +103,19 @@ def _coerce_jsonable(value: Any) -> Any:
     return repr(value)
 
 
-def dispatch(url: str, context: dict) -> None:
-    """Hand a resolved article URL off to the downstream agent (stub).
+def dispatch(url: str, context: dict):
+    """Hand a resolved article URL off to the downstream agent.
+
+    Returns the :class:`obsidian_writer.WriteResult` when the Obsidian write
+    branch ran (status in {"ok","no_summary","error"}), or ``None`` when
+    the URL was deduped, the host wasn't in the writable whitelist, or
+    Obsidian was disabled. Callers can use ``result.article`` to feed the
+    auto-reply pipeline without re-fetching the URL.
 
     For the MVP, this:
       1. Appends a single JSON line to ``~/Documents/wxbot-inbox/inbox.jsonl``
          with the timestamp, URL, and context payload.
-      2. Logs a clear WARNING that the real Hermes integration is not
-         wired up yet.
+      2. Optionally writes an Obsidian markdown via :mod:`obsidian_writer`.
 
     Args:
         url: A resolved article URL (typically ``https://mp.weixin.qq.com/...``
@@ -156,7 +161,7 @@ def dispatch(url: str, context: dict) -> None:
                 url,
                 prior,
             )
-            return
+            return None
 
         try:
             from .obsidian_writer import write_article  # local import: keeps
@@ -215,15 +220,18 @@ def dispatch(url: str, context: dict) -> None:
                 result.status,
                 result.path,
             )
+            return result
         except Exception:
             # Don't let Obsidian failures break the audit path.
             logger.exception("hermes_bridge.obsidian_write_failed")
+            return None
     else:
         logger.info(
             "hermes_bridge: stub-only (no Obsidian) for url=%s (logged to %s)",
             url,
             inbox_path,
         )
+    return None
 
 
 def _is_obsidian_writable(url: str) -> bool:

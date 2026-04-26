@@ -64,13 +64,50 @@ def _make_trigger_handler(
     adb: AdbDriver,
     ocr: "OcrEngine | None",
     card_detector: "CardDetector | None",
+    auto_reply_cfg=None,
+    reply_cfg=None,
+    config_dir: Path | None = None,
 ):
     """Build the real trigger handler closing over runtime dependencies.
 
     ``ocr`` and ``card_detector`` may be ``None`` when the heavy ML stack
     isn't installed. In that case card-style messages are skipped with a
     warning; plain-URL messages still flow through.
+
+    ``auto_reply_cfg`` / ``reply_cfg`` / ``config_dir`` are passed when the
+    auto-reply pipeline (post-dispatch chat reply) is wired in. ``None``
+    keeps the old behaviour: dispatch only, no auto-reply.
     """
+
+    async def _maybe_auto_reply(
+        result, raw_event: dict[str, Any], ctx: dict[str, Any]
+    ) -> None:
+        """Bridge between hermes_dispatch result and the auto_reply module.
+
+        No-op when auto_reply_cfg is None / disabled, or when the writer
+        had no parsed article to summarise from.
+        """
+        if not auto_reply_cfg or not auto_reply_cfg.enabled:
+            return
+        if result is None or getattr(result, "article", None) is None:
+            return
+        if result.status not in ("ok", "no_summary"):
+            # Skeleton / error doc — nothing meaningful to summarise yet.
+            return
+        raw_data = raw_event.get("data", {}) if isinstance(raw_event, dict) else {}
+        notification_key = raw_data.get("key")
+        from .auto_reply import auto_reply_after_dispatch
+
+        await auto_reply_after_dispatch(
+            server=server,
+            adb=adb,
+            notification_key=notification_key,
+            article=result.article,
+            context=ctx,
+            auto_reply_cfg=auto_reply_cfg,
+            reply_cfg=reply_cfg,
+            config_dir=config_dir or Path.cwd(),
+        )
 
     async def _handle(event: TriggerEvent) -> None:
         log.info(
@@ -94,9 +131,14 @@ def _make_trigger_handler(
         if event.urls:
             for url in event.urls:
                 try:
-                    hermes_dispatch(url, ctx)
+                    result = hermes_dispatch(url, ctx)
                 except Exception as exc:  # noqa: BLE001
                     log.error("hermes.dispatch_failed", url=url, error=str(exc))
+                    continue
+                try:
+                    await _maybe_auto_reply(result, event.raw_event, ctx)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("auto_reply.unhandled", url=url, error=str(exc))
             return
 
         # Path 2: card-style message.
@@ -121,10 +163,16 @@ def _make_trigger_handler(
                 log.warning("trigger.sogou_error", error=str(exc))
                 resolved = None
             if resolved:
+                card_ctx = {**ctx, "title": event.card_title}
                 try:
-                    hermes_dispatch(resolved, {**ctx, "title": event.card_title})
+                    result = hermes_dispatch(resolved, card_ctx)
                 except Exception as exc:  # noqa: BLE001
                     log.error("hermes.dispatch_failed", url=resolved, error=str(exc))
+                    return
+                try:
+                    await _maybe_auto_reply(result, event.raw_event, card_ctx)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("auto_reply.unhandled", url=resolved, error=str(exc))
                 return
             log.warning(
                 "trigger.card_title_unresolved",
@@ -168,18 +216,22 @@ def _make_trigger_handler(
         )
 
         if resolution.url:
+            card_ctx = {**ctx, "title": resolution.title, "source": resolution.source}
             try:
-                hermes_dispatch(
-                    resolution.url,
-                    {**ctx, "title": resolution.title, "source": resolution.source},
-                )
+                result = hermes_dispatch(resolution.url, card_ctx)
             except Exception as exc:  # noqa: BLE001
                 log.error("hermes.dispatch_failed", url=resolution.url, error=str(exc))
+                return
+            try:
+                await _maybe_auto_reply(result, event.raw_event, card_ctx)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("auto_reply.unhandled", url=resolution.url, error=str(exc))
+            return
 
     return _handle
 
 
-async def _async_main(config: Config) -> None:
+async def _async_main(config: Config, *, config_dir: Path | None = None) -> None:
     server = WsServer(
         host=config.server.host,
         port=config.server.port,
@@ -220,7 +272,17 @@ async def _async_main(config: Config) -> None:
             hint="run `uv sync` in orchestrator/ to install opencv/easyocr",
         )
 
-    engine.set_trigger_handler(_make_trigger_handler(server, adb, ocr, card_detector))
+    engine.set_trigger_handler(
+        _make_trigger_handler(
+            server,
+            adb,
+            ocr,
+            card_detector,
+            auto_reply_cfg=config.auto_reply,
+            reply_cfg=config.reply,
+            config_dir=config_dir or Path.cwd(),
+        )
+    )
 
     async def _on_event(event: dict[str, Any]) -> None:
         await engine.on_event(event)
@@ -313,7 +375,11 @@ def cli(ctx: click.Context, config_path: Path, verbose: bool) -> None:
         sys.exit(2)
 
     try:
-        asyncio.run(_async_main(config))
+        # config_dir is the directory containing config.yaml — relative paths
+        # in config (e.g. auto_reply.prompt_path = "prompts/reply_summary.md")
+        # are resolved against it.
+        config_dir = Path(config_path).expanduser().resolve().parent
+        asyncio.run(_async_main(config, config_dir=config_dir))
     except KeyboardInterrupt:
         pass
 

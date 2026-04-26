@@ -68,6 +68,28 @@ class ReplyConfig:
 
 
 @dataclass(frozen=True)
+class AutoReplyConfig:
+    """Settings for auto-replying into the originating chat after capture.
+
+    When ``enabled`` is True and the captured chat name (group name for
+    group chats, contact name for DMs) matches ``whitelist_chats``,
+    wxbot generates a short Opus summary using the prompt template at
+    ``prompt_path`` and sends it back to the chat via
+    :func:`wxbot.reply.send_to_current_chat` after driving ``open_chat``
+    on the APK to focus the originating thread.
+
+    Conservative defaults: disabled, empty whitelist (= no chats). Both
+    must be set in ``config.yaml`` to actually fire.
+    """
+
+    enabled: bool = False
+    whitelist_chats: list[str] = field(default_factory=list)
+    prompt_path: Path = Path("prompts/reply_summary.md")
+    vault_label: str = "X Lab 知识库"
+    delay_after_open_chat_ms: int = 2000
+
+
+@dataclass(frozen=True)
 class Config:
     """Top-level orchestrator configuration.
 
@@ -89,6 +111,7 @@ class Config:
     vision: VisionConfig = field(default_factory=VisionConfig)
     hermes: HermesConfig = field(default_factory=HermesConfig)
     reply: ReplyConfig = field(default_factory=ReplyConfig)
+    auto_reply: AutoReplyConfig = field(default_factory=AutoReplyConfig)
 
 
 def _require(cfg: dict, key: str, ctx: str) -> object:
@@ -196,6 +219,11 @@ def load_config(path: Path) -> Config:
         raise ValueError("config: 'reply' must be a mapping")
     reply = _parse_reply(reply_raw)
 
+    auto_reply_raw = raw.get("auto_reply", {}) or {}
+    if not isinstance(auto_reply_raw, dict):
+        raise ValueError("config: 'auto_reply' must be a mapping")
+    auto_reply = _parse_auto_reply(auto_reply_raw)
+
     return Config(
         auth_token=auth_token,
         target_groups=list(target_groups),
@@ -205,6 +233,7 @@ def load_config(path: Path) -> Config:
         vision=vision,
         hermes=hermes,
         reply=reply,
+        auto_reply=auto_reply,
     )
 
 
@@ -243,4 +272,41 @@ def _parse_reply(raw: dict) -> ReplyConfig:
         paste_button_offset=paste_button_offset,
         send_button_xy=send_button_xy,
         gesture_delay_ms=delay_int,
+    )
+
+
+def _parse_auto_reply(raw: dict) -> AutoReplyConfig:
+    """Parse the optional ``auto_reply:`` block. Defaults preserved when omitted."""
+    enabled = bool(raw.get("enabled", False))
+
+    whitelist_raw = raw.get("whitelist_chats", []) or []
+    if not isinstance(whitelist_raw, list) or not all(
+        isinstance(x, str) for x in whitelist_raw
+    ):
+        raise ValueError("config: 'auto_reply.whitelist_chats' must be a list of strings")
+
+    prompt_path_raw = raw.get("prompt_path", "prompts/reply_summary.md")
+    if not isinstance(prompt_path_raw, str) or not prompt_path_raw.strip():
+        raise ValueError("config: 'auto_reply.prompt_path' must be a non-empty string")
+
+    vault_label = str(raw.get("vault_label", "X Lab 知识库")).strip()
+    if not vault_label:
+        raise ValueError("config: 'auto_reply.vault_label' must be a non-empty string")
+
+    delay = raw.get("delay_after_open_chat_ms", 2000)
+    try:
+        delay_int = int(delay)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "config: 'auto_reply.delay_after_open_chat_ms' must be an integer"
+        ) from exc
+    if delay_int < 0:
+        raise ValueError("config: 'auto_reply.delay_after_open_chat_ms' must be >= 0")
+
+    return AutoReplyConfig(
+        enabled=enabled,
+        whitelist_chats=list(whitelist_raw),
+        prompt_path=Path(prompt_path_raw),
+        vault_label=vault_label,
+        delay_after_open_chat_ms=delay_int,
     )

@@ -81,6 +81,10 @@ class WriteResult:
     status: str              # "ok" | "no_summary" | "error"
     title: str
     summary: str | None
+    # Parsed article object (None when fetch failed, i.e. status=="error").
+    # Surfaced so callers like the auto-reply pipeline can derive a short
+    # summary without re-fetching the URL.
+    article: ParsedArticle | None = None
 
 
 # ---------------------------------------------------------------- public API
@@ -151,7 +155,100 @@ def write_article(
     logger.info(
         "obsidian_writer.wrote", path=str(path), status=status, title=article.title
     )
-    return WriteResult(path=path, status=status, title=article.title, summary=summary)
+    return WriteResult(
+        path=path,
+        status=status,
+        title=article.title,
+        summary=summary,
+        article=article,
+    )
+
+
+def summarize_for_reply(
+    article: ParsedArticle,
+    *,
+    chat_type: str,
+    chat_label: str,
+    sender: str | None,
+    prompt_template: str,
+    body_char_limit: int = 4000,
+) -> str | None:
+    """Generate a short (60–100 char) chat-reply summary for an article.
+
+    Uses the same Anthropic client as :func:`_summarize_with_claude` (Opus
+    by default) but with a separate prompt template dedicated to chat
+    replies — see ``orchestrator/prompts/reply_summary.md``.
+
+    The prompt template is read from disk by the caller and passed in here
+    as ``prompt_template`` (a Python ``str.format``-style template with
+    placeholders documented in the markdown header). Returns ``None`` if
+    the SDK / credentials are unavailable, mirroring _summarize_with_claude
+    so callers can soft-fail.
+    """
+    auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not auth_token and not api_key:
+        return None
+    try:
+        import anthropic
+    except ImportError:
+        logger.info("obsidian_writer.anthropic_sdk_missing_for_reply")
+        return None
+
+    body = (article.body_text or "")[:body_char_limit]
+    user_prompt = prompt_template.format(
+        chat_type=chat_type,
+        chat_label=chat_label,
+        sender=sender or "(未知)",
+        source_label=article.source_label,
+        account=article.account or "(未知)",
+        title=article.title,
+        body_excerpt=body,
+    )
+
+    client_kwargs: dict[str, object] = {}
+    if auth_token:
+        client_kwargs["auth_token"] = auth_token
+    base_url = os.environ.get("ANTHROPIC_BASE_URL")
+    if base_url:
+        client_kwargs["base_url"] = base_url
+    timeout_ms = int(os.environ.get("API_TIMEOUT_MS", "60000"))
+    client_kwargs["timeout"] = timeout_ms / 1000.0
+
+    model = (
+        os.environ.get("WXBOT_REPLY_SUMMARY_MODEL")
+        or os.environ.get("WXBOT_SUMMARY_MODEL")
+        or os.environ.get("ANTHROPIC_DEFAULT_OPUS_MODEL")
+        or "claude-opus-4-7"
+    )
+
+    logger.info(
+        "obsidian_writer.summarize_for_reply",
+        model=model,
+        chat_type=chat_type,
+        chat_label=chat_label,
+        title=article.title,
+    )
+    client = anthropic.Anthropic(**client_kwargs)  # type: ignore[arg-type]
+    msg = client.messages.create(
+        model=model,
+        max_tokens=200,  # short reply — 60-100 chars + buffer
+        messages=[{"role": "user", "content": user_prompt}],
+    )
+    if not msg.content:
+        return None
+    parts: list[str] = []
+    for block in msg.content:
+        text = getattr(block, "text", None)
+        if text:
+            parts.append(text)
+    out = "\n".join(parts).strip() or None
+    if out:
+        # Strip trailing punctuation in case the model ignores the prompt.
+        # The caller appends "，已收录到 X Lab 知识库 ✓" so the joint reads
+        # naturally only if the model didn't already terminate the sentence.
+        out = out.rstrip("。.！!？?；;")
+    return out
 
 
 def refresh_article(
