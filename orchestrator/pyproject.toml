@@ -22,6 +22,11 @@ dependencies = [
     # Soft-imported in fetchers/youtube.py so missing install degrades to
     # a placeholder body instead of a hard failure.
     "youtube-transcript-api>=0.6",
+    # Anthropic Claude SDK for Opus summarization. Required for any non-empty
+    # markdown body. Soft-imported in obsidian_writer._summarize_with_claude
+    # so missing install degrades to status=no_summary, but this is a
+    # critical-path runtime dep — not optional in normal use.
+    "anthropic>=0.39",
 ]
 
 [project.scripts]

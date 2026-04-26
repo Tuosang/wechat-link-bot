@@ -162,26 +162,100 @@ def test_send_via_adbkeyboard_focuses_then_broadcasts_then_taps_send(
 ) -> None:
     asyncio.run(send_via_adbkeyboard("中文测试 hello", adb, coords))
 
-    # Sequence: tap input (focus) -> shell broadcast -> tap send
+    # Sequence:
+    #   shell(settings get default_input_method)  ← IME probe
+    #   tap input (focus)
+    #   shell(am broadcast ADB_INPUT_TEXT ...)
+    #   tap send
+    # The mocked shell returns "" so the auto-switch branch stays out of the
+    # picture — see test_send_via_adbkeyboard_switches_ime_when_probe_finds_other.
     kinds = [c[0] for c in adb.calls]
-    assert kinds == ["tap", "shell", "tap"]
+    assert kinds == ["shell", "tap", "shell", "tap"]
+
+    # IME probe argv
+    probe_argv = adb.calls[0][1]
+    assert probe_argv[0] == "settings"
+    assert "default_input_method" in probe_argv
 
     # focus tap
-    assert adb.calls[0][1] == (500, 2000)
+    assert adb.calls[1][1] == (500, 2000)
 
-    # shell argv is the ADBKeyBoard broadcast
-    argv = adb.calls[1][1]
+    # broadcast shell argv
+    argv = adb.calls[2][1]
     assert argv[0] == "am"
     assert argv[1] == "broadcast"
     assert "-a" in argv and "ADB_INPUT_TEXT" in argv
     assert "--es" in argv and "msg" in argv
-    # Last argv element should be the shell-quoted text. shlex.quote wraps
-    # non-ascii / spacey strings in single quotes — assert the original text
-    # is present somewhere in that last token.
     assert "中文测试 hello" in argv[-1]
 
     # send tap
-    assert adb.calls[2][1] == (950, 2050)
+    assert adb.calls[3][1] == (950, 2050)
+
+
+def test_send_via_adbkeyboard_temp_switches_ime_and_restores(
+    coords: ReplyCoords,
+) -> None:
+    """When probe finds a non-ADBKeyBoard IME, we switch to ADBKeyBoard for
+    the send and restore the original IME at the end."""
+    original = "com.bytedance.android.doubaoime/.ImeService"
+
+    class _SmartAdb(_RecordingAdb):
+        async def shell(
+            self,
+            argv: list[str],
+            *,
+            device_serial: str | None = None,
+            timeout: float = 20.0,
+        ) -> str:
+            self.calls.append(
+                ("shell", tuple(argv), {"device_serial": device_serial, "timeout": timeout})
+            )
+            if argv[:3] == ["settings", "get", "secure"]:
+                return original + "\n"
+            if argv[:2] == ["pm", "list"]:
+                return "package:com.android.adbkeyboard\n"
+            return ""
+
+    adb = _SmartAdb()
+    asyncio.run(send_via_adbkeyboard("hi", adb, coords))
+
+    shell_calls = [c[1] for c in adb.calls if c[0] == "shell"]
+    # IME probe + pm list + ime enable + ime set (to ADBKeyBoard) + broadcast + ime set (restore)
+    assert any("default_input_method" in tuple(a) for a in shell_calls)
+    assert any(tuple(a)[:2] == ("pm", "list") for a in shell_calls)
+    assert any(
+        tuple(a) == ("ime", "set", "com.android.adbkeyboard/.AdbIME") for a in shell_calls
+    )
+    # Last shell call must restore the original IME — guarantees user's
+    # daily input method is not left mutated.
+    last_shell = shell_calls[-1]
+    assert tuple(last_shell) == ("ime", "set", original), shell_calls
+
+
+def test_send_via_adbkeyboard_raises_if_keyboard_not_installed(
+    coords: ReplyCoords,
+) -> None:
+    """Probe finds non-ADBKeyBoard IME, but pm list shows it's missing → raise."""
+    class _MissingAdb(_RecordingAdb):
+        async def shell(
+            self,
+            argv: list[str],
+            *,
+            device_serial: str | None = None,
+            timeout: float = 20.0,
+        ) -> str:
+            self.calls.append(
+                ("shell", tuple(argv), {"device_serial": device_serial, "timeout": timeout})
+            )
+            if argv[:3] == ["settings", "get", "secure"]:
+                return "com.example.someime/.Ime\n"
+            if argv[:2] == ["pm", "list"]:
+                return ""  # not installed
+            return ""
+
+    adb = _MissingAdb()
+    with pytest.raises(RuntimeError, match="ADBKeyBoard.apk not installed"):
+        asyncio.run(send_via_adbkeyboard("hi", adb, coords))
 
 
 # ----------------------------------------------------------------- top level

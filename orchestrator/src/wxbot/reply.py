@@ -159,46 +159,112 @@ async def send_to_current_chat_via_clipboard(
 # -------------------------------------------------------------- adbkeyboard path
 
 
+_ADBKEYBOARD_IME = "com.android.adbkeyboard/.AdbIME"
+
+
+async def _get_default_ime(adb: AdbDriver, *, device_serial: str | None = None) -> str | None:
+    """Return the device's current default IME id, or None if probe fails."""
+    try:
+        out = await adb.shell(
+            ["settings", "get", "secure", "default_input_method"],
+            device_serial=device_serial,
+        )
+        ime = (out or "").strip()
+        return ime or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 async def send_via_adbkeyboard(
     text: str,
     adb: AdbDriver,
     coords: ReplyCoords,
     *,
     device_serial: str | None = None,
+    auto_switch_ime: bool = True,
 ) -> None:
     """Inject ``text`` via the ADBKeyBoard IME, then tap send.
 
-    Requires the ADBKeyBoard APK to be installed AND enabled as the default
-    IME (``adb shell ime set com.android.adbkeyboard/.AdbIME``). The IME
-    listens for the broadcast action ``ADB_INPUT_TEXT`` with a string extra
-    ``msg`` and injects it into whichever input field currently has focus.
+    Requires the ADBKeyBoard APK to be installed. By default
+    (``auto_switch_ime=True``) we *temporarily* switch the default IME to
+    ADBKeyBoard for the duration of one send and restore the original IME
+    afterward, so the user's daily input method (e.g. Doubao, Sogou) is not
+    disturbed. Set ``auto_switch_ime=False`` if the caller has already set
+    ADBKeyBoard as the default IME and wants no IME mutation.
 
     Reference: https://github.com/senzhk/ADBKeyBoard
 
     Pre-conditions:
       * Target chat is open on screen.
-      * ADBKeyBoard is the default IME on the device.
+      * ADBKeyBoard.apk installed (we check; if missing we raise).
     """
     delay = coords.gesture_delay_ms / 1000.0
 
-    # 1. Tap the input field to give it focus (so the IME has a target).
-    fx, fy = coords.input_field_xy
-    await adb.tap(fx, fy, device_serial=device_serial)
-    await asyncio.sleep(delay)
+    original_ime: str | None = None
+    if auto_switch_ime:
+        original_ime = await _get_default_ime(adb, device_serial=device_serial)
+        # If the probe came back empty (likely a mocked / non-real device),
+        # don't try to switch — leave whatever the caller pre-configured.
+        if original_ime and original_ime != _ADBKEYBOARD_IME:
+            # Quick install probe so we don't mid-flight discover ADBKeyBoard
+            # is missing — fail loudly with an actionable message.
+            packages = await adb.shell(
+                ["pm", "list", "packages", "com.android.adbkeyboard"],
+                device_serial=device_serial,
+            )
+            if "com.android.adbkeyboard" not in (packages or ""):
+                raise RuntimeError(
+                    "ADBKeyBoard.apk not installed. Sideload from "
+                    "https://github.com/senzhk/ADBKeyBoard or use --method clipboard."
+                )
+            await adb.shell(
+                ["ime", "enable", _ADBKEYBOARD_IME], device_serial=device_serial
+            )
+            await adb.shell(
+                ["ime", "set", _ADBKEYBOARD_IME], device_serial=device_serial
+            )
+            await asyncio.sleep(0.3)
+            log.info("reply.ime_temp_switch", from_ime=original_ime, to_ime=_ADBKEYBOARD_IME)
 
-    # 2. Broadcast the text. Quote with shlex so embedded spaces / punctuation
-    #    survive the shell parser on the device side.
-    quoted = shlex.quote(text)
-    await adb.shell(
-        ["am", "broadcast", "-a", "ADB_INPUT_TEXT", "--es", "msg", quoted],
-        device_serial=device_serial,
-    )
-    await asyncio.sleep(delay)
+    try:
+        # 1. Tap the input field to give it focus (so the IME has a target).
+        fx, fy = coords.input_field_xy
+        await adb.tap(fx, fy, device_serial=device_serial)
+        await asyncio.sleep(delay)
 
-    # 3. Tap send.
-    sx, sy = coords.send_button_xy
-    await adb.tap(sx, sy, device_serial=device_serial)
-    log.info("reply.adbkeyboard_done", chars=len(text), send_xy=(sx, sy))
+        # 2. Broadcast the text. Quote with shlex so embedded spaces /
+        #    punctuation survive the shell parser on the device side.
+        quoted = shlex.quote(text)
+        await adb.shell(
+            ["am", "broadcast", "-a", "ADB_INPUT_TEXT", "--es", "msg", quoted],
+            device_serial=device_serial,
+        )
+        await asyncio.sleep(delay)
+
+        # 3. Tap send.
+        sx, sy = coords.send_button_xy
+        await adb.tap(sx, sy, device_serial=device_serial)
+        log.info("reply.adbkeyboard_done", chars=len(text), send_xy=(sx, sy))
+    finally:
+        # Restore the user's prior IME no matter what — this runs even if
+        # the body raised. Only restore if we actually performed a switch
+        # (i.e. probe returned a real IME different from ADBKeyBoard).
+        if (
+            auto_switch_ime
+            and original_ime
+            and original_ime != _ADBKEYBOARD_IME
+        ):
+            try:
+                await adb.shell(
+                    ["ime", "set", original_ime], device_serial=device_serial
+                )
+                log.info("reply.ime_restored", ime=original_ime)
+            except Exception:  # noqa: BLE001
+                log.warning(
+                    "reply.ime_restore_failed",
+                    ime=original_ime,
+                    hint="run `adb shell ime set " + original_ime + "` manually to restore",
+                )
 
 
 # ------------------------------------------------------------------- top-level
