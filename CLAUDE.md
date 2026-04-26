@@ -3,7 +3,7 @@
 > 本文件是 **Agent 上下文**：未来任何 Claude Code / Codex / Cursor 会话接手本项目时的唯一事实来源。
 > 不要复述 README 里已有的内容；本文档专注 **决策、约束、已知问题** —— 那些读代码读不出来的事。
 
-最近一次大改：2026-04-25（从空仓库到端到端跑通的"创世日"）。
+最近一次大改：2026-04-26（多源 fetcher + 24h dedup + 敏感路由 + 主动回复 + MessagingStyle 解析全部上线）。
 
 ---
 
@@ -13,11 +13,17 @@
 
 完整链路：
 ```
-WeChat 推送通知 → APK NotificationListener → WS 推到 Mac orchestrator
-  → 决策引擎过滤(全捕获模式: 任何聊天有 URL/卡片就处理)
-  → Sogou 反查或正则提 URL → curl 抓 mp.weixin 正文(WeChat UA + shell=True)
+WeChat 推送通知 (含 NotificationCompat.MessagingStyle 拆出每条原文)
+  → APK NotificationListener → WS 推到 Mac orchestrator
+  → 决策引擎过滤(全捕获模式: 任何聊天有 URL/卡片就处理；messages 非空时逐条展开)
+  → fetchers/ 路由到 mp_weixin / youtube / douyin / xhs (无匹配走 generic article)
+     - mp.weixin: curl + WeChat UA + shell=True
+     - YouTube: oembed + youtube-transcript-api
+     - 抖音 / 小红书: RENDER_DATA / __INITIAL_STATE__ 抽 JSON
+  → 24h URL-key dedup（命中跳过 Obsidian 写入，但审计 JSONL 仍写）
   → Anthropic Claude Opus 通过用户私有代理摘要
-  → 写 Markdown 到 X_Lab_Library/_Message_Bot/<YY-MM-DD>/<标题>.md
+  → 敏感关键词命中 → Inner-Library；否则 → X_Lab_Library
+  → 写 Markdown 到 <vault>/_Message_Bot/<YY-MM-DD>/<标题>.md
 ```
 
 ---
@@ -59,57 +65,102 @@ status: read | pending-summary | pending-manual | error
 - 标题来自通知文本里的 `[链接] <title>` 提取，不是 mp.weixin 原文 `h1`
 - 重名自动加 `-2` `-3` 后缀
 
+### 6. URL key 规范化（dedup 用，2026-04-26）
+- mp.weixin 折叠到 `/s/<token>`（剥掉一切签名 query），同一文章不同分享链接判同一篇
+- 其他 host 只去 `#fragment`，保留 query（短链跳转的 `?from=` 经常是有用区分）
+- 实现在 `wxbot/dedup.py::_url_key`；改动会直接影响"什么算重复"，慎改
+- 持久化到 `~/Documents/wxbot-inbox/dedup.jsonl`（追加写，启动时全量加载）
+
+### 7. EXTRA_MESSAGES 优先于 EXTRA_TEXT（2026-04-26）
+- WeChat 把 N 条新消息合并到一个 notification 时，`EXTRA_TEXT` 只剩聚合摘要 `[N条]X: latest...`，前 N-1 条原文丢失
+- APK 端 `NotifyService.kt` 读 `NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(...)`，把每条独立 message 序列化进 envelope 的 `messages: [{text, time_ms, sender}]`
+- Mac 端 `decision.py`：`messages` 非空 → 逐条展开；为空 → 回退老的 EXTRA_TEXT 路径
+- **任何对决策 / 触发器的改动必须保留这个 fallback**（旧 APK 永远不会推 messages）
+
 ---
 
 ## 关键文件地图
 
 ```
 /Users/yanxu/wechat-link-bot/
-├── README.md                     用户面向：架构图 + 安装步骤
+├── README.md                     用户面向：feature 列表 + 安装 + CLI
 ├── CLAUDE.md                     本文件（Agent 上下文）
-├── docs/PROTOCOL.md              APK ↔ Mac WS 协议契约
+├── docs/
+│   ├── PROTOCOL.md               APK ↔ Mac WS 协议契约（含 messages[]）
+│   ├── REPLY_DESIGN.md           主动回复方案权衡（clipboard vs ADBKeyBoard）
+│   └── REPLY_SETUP.md            坐标校准 + ADBKeyBoard sideload 步骤
 ├── apk/                          Android Kotlin 项目
 │   └── app/src/main/kotlin/com/yanxu/wxbot/bridge/
 │       ├── MainActivity.kt       设置界面 (host/port/token)
-│       ├── svc/NotifyService.kt  NotificationListenerService
+│       ├── svc/NotifyService.kt  NotificationListenerService（含 MessagingStyle 解析）
 │       ├── svc/ClipboardWatcher.kt
 │       ├── svc/BridgeService.kt  前台 service + WS 生命周期
 │       ├── net/WsClient.kt       OkHttp 长连，1/2/5/10/30s 退避
-│       ├── net/Envelope.kt       JSON 帧 schema
+│       ├── net/Envelope.kt       JSON 帧 schema（含 messages 数组）
 │       └── store/PendingIntentCache.kt   LRU 50 条
 ├── orchestrator/                 Mac Python (uv 项目)
-│   ├── config.yaml               实时配置（capture_mode, my_names, ...）
+│   ├── config.yaml               实时配置（capture_mode, my_names, hermes, reply, ...）
+│   ├── config.example.yaml       脱敏模板
 │   ├── .env                      凭证（gitignored，含 Anthropic AUTH_TOKEN）
-│   └── src/wxbot/
-│       ├── main.py               入口 + 触发器接线
-│       ├── ws_server.py          WS 服务，单客户端最新胜
-│       ├── decision.py           群/@/去重/前向/反向窗口
-│       ├── adb.py                screencap/tap/swipe wrapper
-│       ├── obsidian_writer.py    抓正文 + Opus 摘要 + 写 Markdown
-│       ├── hermes_bridge.py      JSONL audit + 路由到 obsidian_writer
-│       ├── vision/sogou.py       搜狗微信反查（含 JS 跳转解析）
-│       ├── vision/ocr.py         EasyOCR 懒加载（cv2 没装时不加载）
-│       └── vision/card.py        OpenCV 卡片识别（同上）
+│   ├── src/wxbot/
+│   │   ├── main.py               Click CLI（无子命令=跑 orchestrator；refresh / refresh-all-pending / reply）
+│   │   ├── __main__.py           `python -m wxbot` 入口
+│   │   ├── config.py             dataclass 化的 config + 验证
+│   │   ├── ws_server.py          WS 服务，单客户端最新胜
+│   │   ├── decision.py           群/@/dedup 触发；messages[] 非空时逐条展开
+│   │   ├── adb.py                screencap/tap/swipe/input wrapper
+│   │   ├── obsidian_writer.py    fetch + Opus 摘要 + 写 Markdown + refresh_article API
+│   │   ├── hermes_bridge.py      JSONL audit + dedup gate + 路由到 inner/public vault
+│   │   ├── dedup.py              24h URL-key 去重（jsonl 持久化）
+│   │   ├── reply.py              clipboard / ADBKeyBoard 通道；调 send_to_current_chat
+│   │   ├── card_pipeline.py      open_chat → 截图 → OCR → Sogou 全流程
+│   │   ├── fetchers/             多源抓取路由
+│   │   │   ├── __init__.py       fetch_for_url(url) 路由器
+│   │   │   ├── mp_weixin.py      curl + WeChat UA + shell=True（从 obsidian_writer 抽出）
+│   │   │   ├── youtube.py        oembed + youtube-transcript-api
+│   │   │   ├── douyin.py         短链 follow + RENDER_DATA
+│   │   │   └── xhs.py            短链 follow + __INITIAL_STATE__
+│   │   └── vision/
+│   │       ├── sogou.py          搜狗微信反查（含 JS 跳转解析）
+│   │       ├── ocr.py            EasyOCR 懒加载（cv2 没装时不加载）
+│   │       └── card.py           OpenCV 卡片识别（同上）
+│   └── tests/                    pytest（不依赖 cv2/anthropic）
+│       ├── test_decision_messages.py     messages[] 展开行为
+│       ├── test_dedup.py                 URL key 规范化 + 24h 窗
+│       ├── test_fetchers.py              路由器 + 单源 mock
+│       ├── test_obsidian_writer_routing.py  inner/public vault 选择
+│       ├── test_refresh_all_pending.py   批量 refresh CLI
+│       ├── test_reply.py                 clipboard / adbkeyboard 通道
+│       └── test_routing.py               敏感关键词匹配
 └── scripts/
     ├── install_apk.sh            ./gradlew assembleDebug + adb install
     ├── run_orchestrator.sh       source .env + uv sync + python -m wxbot
-    └── refresh_doc.py            **重要**：当 mp.weixin 反爬挡住时手动闭环
+    ├── refresh_doc.py            老接口的薄壳（=> wxbot refresh）
+    └── diagnose_notifications.py 扫 inbox.jsonl 报告合并通知频率/丢失估计
 
 外部资源：
-~/Workspaces/X_Lab_Library/_Message_Bot/<YY-MM-DD>/   每日捕获产出
+~/Workspaces/X_Lab_Library/_Message_Bot/<YY-MM-DD>/   公共 vault 的每日捕获产出
+~/Workspaces/Inner-Library/03-AI日报/<YY-MM-DD>/      敏感关键词命中时走这里
 ~/Documents/wxbot-inbox/inbox.jsonl                    所有触发的 audit log
+~/Documents/wxbot-inbox/dedup.jsonl                    24h dedup 持久化
 ~/.claude/projects/-Users-yanxu/<session-id>.jsonl     这次对话的完整记录
 ```
 
 ---
 
-## 当前运行状态（2026-04-25 23:30）
+## 当前运行状态（2026-04-26）
 
 - ✅ orchestrator 在跑（PID 不固定，看 `lsof -i :9876`）
 - ✅ 三星 Galaxy Z Flip5 (SM-F731U / Android 13) APK 已装、已授通知权限
 - ✅ adb reverse tcp:9876 tcp:9876 已建立（手机配 `127.0.0.1:9876` 走 USB 隧道）
 - ✅ 凭证（Anthropic 代理）写在 `.env`，自动从 run_orchestrator.sh 加载
 - ✅ Obsidian 写入到 X_Lab_Library/_Message_Bot/，summary 用 Opus
+- ✅ Inner-Library 路由就位（`hermes.sensitive_keywords` 命中走 Inner-Library）
+- ✅ 24h URL dedup 上线（`~/Documents/wxbot-inbox/dedup.jsonl`）
+- ✅ 多源 fetcher：mp.weixin / YouTube / 抖音 / 小红书（`fetchers/__init__.py` 路由）
+- ✅ MessagingStyle 解析：合并通知里的每条原文都能展开（APK + Mac 端都已部署）
+- ✅ CLI 子命令：`wxbot refresh` / `refresh-all-pending` / `reply --text` 全部可用
+- ✅ 主动回复（MVP）：clipboard / ADBKeyBoard 两通道；坐标在 `config.yaml::reply` 配
 
 启动命令（标准）：
 ```bash
@@ -135,32 +186,25 @@ set -a && source .env && set +a && PYTHONPATH=src .venv/bin/python -m wxbot --co
 
 ## 未来开发线索（按优先级）
 
-### P1 — 影响日常使用
-- [x] **refresh_doc.py 集成到 wxbot CLI** ✅ 2026-04-26
-      - `python -m wxbot refresh <path>` 走 `obsidian_writer.refresh_article`
-      - 复用 `_render_markdown` 单一渲染源（不再有重复 markdown 模板）
-      - 保留 `created` / `captured_at` / `## 我的笔记` 段
-      - `scripts/refresh_doc.py` 仍存在但变成同 API 的薄壳
-- [x] **Inner-Library 路由** ✅ 2026-04-26
-      - 配置：`hermes.inner_obsidian_vault` / `inner_obsidian_subfolder` / `sensitive_keywords`
-      - 命中（group/sender/message_text/title/url 任一含关键词）走 Inner-Library，否则 X_Lab_Library
-      - inner_vault 未配置但命中关键词 → fallback 到 public + WARNING（不静默丢）
-      - 默认敏感词：HR / 合同 / 客户 / 内部 / 私（可在 config.yaml 覆盖）
-- [x] **去重跨天** ✅ 2026-04-26
-      - `wxbot/dedup.py` 模块：`~/Documents/wxbot-inbox/dedup.jsonl` 持久化
-      - URL key：mp.weixin 折叠到 `/s/<token>`，其他 URL 去掉 fragment
-      - 默认 24h 窗；命中时跳过 Obsidian 写入（**审计 JSONL 仍写**，不漏）
-      - skeleton/error 文件不占 dedup 名额（下次转发会重试）
+### P1 — ✅ 全部已完成（2026-04-26）
+- [x] **refresh_doc.py 集成到 wxbot CLI** —— `wxbot refresh <path>` / `refresh-all-pending [VAULT]`，走 `obsidian_writer.refresh_article`，单一渲染源（`_render_markdown`），保留 `created` / `captured_at` / `## 我的笔记`
+- [x] **Inner-Library 路由** —— `hermes.inner_obsidian_vault` / `sensitive_keywords` 命中（group/sender/text/title/url 任一含关键词）走 Inner-Library；inner_vault 未配置但命中 → fallback 到 public + WARNING
+- [x] **24h 跨天去重** —— `wxbot/dedup.py` + `dedup.jsonl`；mp.weixin 折叠到 `/s/<token>`；命中跳过 Obsidian 写入但**审计 JSONL 仍写**；skeleton/error 不占 dedup 名额
+- [x] **多源 fetcher** —— mp.weixin / YouTube / 抖音 / 小红书全部独立模块，`fetchers/__init__.py` 路由
+- [x] **MessagingStyle 解析** —— APK 端读 `EXTRA_MESSAGES` 把每条原文独立推上来，Mac 端 `decision.py` 逐条展开
 
-### P2 — 新场景
-- [ ] **图片消息处理**：`uv sync` 装 OCR，ADB 自动 tap 卡片 → 截图 → OCR → Sogou
+### P2 — 新场景（按用户反馈优先级）
+- [ ] **回复"自动选聊天"**：当前 `wxbot reply` 要求用户手动打开聊天；未来加 `wxbot reply --to <群名>` 走 ADB 唤起 PendingIntent 或搜索
+- [ ] **图片消息处理**：`uv sync` 装 OCR，ADB 自动 tap 卡片 → 截图 → OCR → Sogou（cv2/easyocr ~1.5GB）
 - [ ] **语音消息转写**：`[语音]` → ADB tap → 长按 → 转文字 → 抓
-- [ ] **小红书 / 抖音卡片**：xhslink 短链已能抓但摘要质量差，需要专门 fetch 路径
+- [ ] **小红书 / 抖音 fetch 健壮化**：现在是 best-effort 抽 RENDER_DATA / __INITIAL_STATE__，页面结构改了就崩；考虑 playwright fallback 走 JS 渲染
+- [ ] **抖音 / 小红书摘要质量**：JSON 抽出来的字段（caption / 标签）信息密度低，Opus 摘要不出彩；可能要单独 prompt 模板
 
 ### P3 — 架构升级
 - [ ] **本地小模型分流**：简单消息走 Haiku，复杂走 Opus（成本优化，目前全 Opus）
-- [ ] **Windows 端口移植**：当前只在 macOS 跑（curl shell=True 行为依赖 /bin/sh）
+- [ ] **Windows 端口移植**：当前只在 macOS 跑（curl shell=True 行为依赖 /bin/sh；reply 走 pbcopy）
 - [ ] **多设备支持**：现在 WS server 是 latest-client-wins，要改成多客户端并行
+- [ ] **dedup.jsonl 自动 compact**：append-only 不会自动清理过期记录，跑久了会臃肿
 
 ---
 
