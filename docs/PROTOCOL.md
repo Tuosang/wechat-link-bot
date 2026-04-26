@@ -105,6 +105,7 @@ Notes:
 - WeChat coalesces multiple messages from the same chat under one `key`. The APK MUST forward EVERY `onNotificationPosted` call (including updates), not just the latest, to avoid the polling-loss problem.
 - `messages` is extracted from `Notification.EXTRA_MESSAGES` (NotificationCompat.MessagingStyle). When non-empty, it preserves each per-message body in the chat thread — even when WeChat coalesces them under one key and `text` only shows the aggregate `[N条]X: latest` summary. Empty array if the source app does not use MessagingStyle. Orchestrator prefers `messages` for trigger expansion when non-empty (each entry becomes its own decision-engine pass).
 - Each entry in `messages`: `text` is required; `time_ms` is the message epoch in ms (may be `null`); `sender` is the display name from the bundled `Person` (`null` for self-sent messages or pre-Person APIs).
+- **Cold-start replay**: when `NotificationListenerService.onListenerConnected` fires (after APK boot / system rebind / user re-enabling notification access), the APK additionally replays every active notification in `watchedPackages` (filtered by `postTime` within the last 6 h, capped at the most recent 50, paced 100 ms each) as a synthetic `notification.posted` event. Receivers should rely on their own dedup (we recommend `(key, text)` hash with 30s TTL) since the same notification may then be delivered twice (once on cold-start replay, once on the next live `onNotificationPosted`).
 
 ### `notification.removed`
 

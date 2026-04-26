@@ -16,6 +16,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
@@ -56,14 +57,58 @@ class NotifyService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         Log.i(TAG, "onListenerConnected")
-        // Try to populate cache with whatever is currently shown so cold-start
-        // open_chat after restart still works for visible notifications.
-        try {
-            activeNotifications?.forEach { sbn ->
-                if (sbn.packageName in watchedPackages) cachePendingIntent(sbn)
-            }
+        val now = System.currentTimeMillis()
+
+        // Pull active notifications once. We use this snapshot for both
+        // PendingIntent caching (cold-start open_chat) and replay.
+        val active = try {
+            activeNotifications ?: emptyArray()
         } catch (t: Throwable) {
             Log.w(TAG, "activeNotifications failed: ${t.message}")
+            emptyArray()
+        }
+
+        // Preserve original behavior: cache PendingIntents synchronously so
+        // cold-start `open_chat` works for any currently-visible notification.
+        active.forEach { sbn ->
+            if (sbn.packageName in watchedPackages) cachePendingIntent(sbn)
+        }
+
+        // New behavior: replay historical notifications as synthetic
+        // notification.posted events so the orchestrator catches up on
+        // anything the user received while we were offline (BridgeService
+        // restart / system rebind / re-grant of notification access).
+        // Bounded by REPLAY_MAX_AGE_MS and REPLAY_MAX_COUNT; orchestrator
+        // dedup (key+text hash, 30s TTL) absorbs any overlap with the next
+        // live `onNotificationPosted` for the same notification.
+        val candidates = active
+            .filter { it.packageName in watchedPackages }
+            .filter { now - it.postTime <= REPLAY_MAX_AGE_MS }
+            .sortedBy { it.postTime }
+            .takeLast(REPLAY_MAX_COUNT)
+
+        if (candidates.isEmpty()) {
+            Log.i(TAG, "onListenerConnected: no replay candidates")
+            return
+        }
+        Log.i(TAG, "onListenerConnected: replaying ${candidates.size} historical notifications")
+
+        scope.launch {
+            candidates.forEachIndexed { idx, sbn ->
+                try {
+                    val payload = buildPostedPayload(sbn)
+                    val event = Frames.event(
+                        kind = "notification.posted",
+                        data = Wire.toElement(payload),
+                    )
+                    BridgeService.enqueue(this@NotifyService, event.toString())
+                    Log.d(TAG, "replay ${idx + 1}/${candidates.size}: ${sbn.key}")
+                } catch (t: Throwable) {
+                    Log.w(TAG, "replay failed for ${sbn.key}: ${t.message}")
+                }
+                delay(REPLAY_PACING_MS)
+            }
+            Log.i(TAG, "onListenerConnected: replay done")
         }
     }
 
@@ -187,6 +232,11 @@ class NotifyService : NotificationListenerService() {
 
     companion object {
         private const val TAG = "NotifyService"
+        // Cold-start replay budget: only revive notifications that arrived in
+        // the last 6 hours and cap the most recent 50, paced 100 ms apart.
+        private const val REPLAY_MAX_AGE_MS = 6L * 60 * 60 * 1000
+        private const val REPLAY_MAX_COUNT = 50
+        private const val REPLAY_PACING_MS = 100L
     }
 }
 
