@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.lifecycle.lifecycleScope
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -51,12 +52,25 @@ import androidx.core.content.ContextCompat
 import com.yanxu.wxbot.bridge.store.Settings as AppSettings
 import com.yanxu.wxbot.bridge.svc.BridgeService
 import com.yanxu.wxbot.bridge.svc.NotifyService
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Auto-start BridgeService when the app is opened and the user has
+        // previously enabled wxbot. Avoids the manual toggle dance after
+        // every APK reinstall (DataStore prefs survive reinstall, but the
+        // service does not, so without this users have to re-toggle the
+        // Switch each time).
+        val app = applicationContext as BridgeApp
+        lifecycleScope.launch {
+            val settings = app.prefs.flow.first()
+            if (settings.enabled) {
+                BridgeService.start(this@MainActivity)
+            }
+        }
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
