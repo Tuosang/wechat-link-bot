@@ -136,7 +136,8 @@ status: read | pending-summary | pending-manual | error
     ├── install_apk.sh            ./gradlew assembleDebug + adb install
     ├── run_orchestrator.sh       source .env + uv sync + python -m wxbot
     ├── refresh_doc.py            老接口的薄壳（=> wxbot refresh）
-    └── diagnose_notifications.py 扫 inbox.jsonl 报告合并通知频率/丢失估计
+    ├── diagnose_notifications.py 扫 inbox.jsonl 报告合并通知频率/丢失估计
+    └── smoke_test.sh             一键环境健康检查（pytest + import + CLI；--with-network 加 oembed 探测）
 
 外部资源：
 ~/Workspaces/X_Lab_Library/_Message_Bot/<YY-MM-DD>/   公共 vault 的每日捕获产出

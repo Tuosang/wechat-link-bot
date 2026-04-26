@@ -190,6 +190,11 @@ Both require calibrating `reply.input_field_xy`, `paste_button_offset`,
   MessagingStyle extraction is in effect).
 - Per-(group, sender) burst rate.
 
+`scripts/smoke_test.sh` is a one-shot environment-health check: runs `pytest`,
+verifies all critical imports resolve, and confirms the CLI subcommands wire
+up. Pass `--with-network` to additionally probe YouTube oembed (validates the
+fetcher's network path is alive). Exits non-zero on any failure.
+
 ## Repository layout
 
 ```
@@ -210,7 +215,8 @@ wechat-link-bot/
     ├── install_apk.sh
     ├── run_orchestrator.sh
     ├── refresh_doc.py
-    └── diagnose_notifications.py
+    ├── diagnose_notifications.py
+    └── smoke_test.sh
 ```
 
 ## See also
