@@ -85,9 +85,14 @@ class WxbotAccessibilityService : AccessibilityService() {
         // 2. Set text via ACTION_SET_TEXT. ACTION_SET_TEXT replaces the entire
         //    field contents, which is what we want — we don't append to a
         //    half-typed user draft.
+        // The constant AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE_VALUE
+        // exists since API 21 but Kotlin's import resolution flakes on it under
+        // some AGP versions; the string value is part of the public API contract
+        // (documented "Constant Value: ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE_VALUE")
+        // so we hard-code it. Stable since 21.
         val args = Bundle().apply {
             putCharSequence(
-                AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE_VALUE,
+                "ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE_VALUE",
                 text,
             )
         }
