@@ -38,6 +38,7 @@ class _WriteSpy:
         *,
         summarize: bool = True,
         timeout: float = 120.0,
+        webview_fetcher=None,
     ) -> _FakeWriteResult:
         self.calls.append(
             {

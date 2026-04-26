@@ -26,7 +26,17 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+# Type alias for the optional APK-WebView fallback fetcher.
+#
+# Signature: ``(url: str) -> tuple[str, str] | None`` returning
+# ``(html_text, final_url)`` on success, or ``None`` if the WebView path
+# itself failed (Mac-side curl failure already returned). Implementations
+# typically bridge the synchronous fetch path to the WS server's async
+# ``send_request("fetch_via_webview", ...)`` via
+# ``asyncio.run_coroutine_threadsafe`` — see ``main.py``'s wiring.
+WebViewFetcher = Callable[[str], "tuple[str, str] | None"]
 
 import requests
 import structlog
@@ -98,12 +108,20 @@ def write_article(
     *,
     summarize: bool = True,
     timeout: float = 120.0,
+    webview_fetcher: WebViewFetcher | None = None,
 ) -> WriteResult:
     """Fetch ``url``, render an Obsidian doc, save under the vault.
 
     Always returns a :class:`WriteResult`. Never raises on the happy path; on
     network or parse failures it writes a skeleton file with ``status=error``
     and the failure reason embedded so the user has a manual-fixup target.
+
+    ``webview_fetcher`` is an optional fallback used only by the mp.weixin
+    fetcher: when Mac-side curl returns the throttle / error page, we ask
+    the APK to render the URL in a real Android WebView (which executes
+    mp.weixin's JS challenge + carries fresh cookies) and parse the
+    resulting HTML. ``None`` keeps the legacy curl-only behaviour and just
+    falls through to the skeleton path on throttle.
     """
     # Layout: <vault>/<subfolder>/<YY-MM-DD>/<title>.md — one folder per
     # capture day, mirroring the user's "开发日志｜YYMMDD" convention.
@@ -112,7 +130,7 @@ def write_article(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        article = _fetch_and_parse(url, timeout=timeout)
+        article = _fetch_and_parse(url, timeout=timeout, webview_fetcher=webview_fetcher)
     except Exception as exc:  # noqa: BLE001 — best-effort
         logger.warning("obsidian_writer.fetch_failed", error=str(exc))
         return _write_skeleton(
@@ -256,6 +274,7 @@ def refresh_article(
     *,
     summarize: bool = True,
     timeout: float = 120.0,
+    webview_fetcher: WebViewFetcher | None = None,
 ) -> WriteResult:
     """Re-fetch + re-summarize an existing capture doc, overwriting in place.
 
@@ -307,7 +326,7 @@ def refresh_article(
         "captured_at": fm.get("captured_at", "").strip() or None,
     }
 
-    article = _fetch_and_parse(url, timeout=timeout)
+    article = _fetch_and_parse(url, timeout=timeout, webview_fetcher=webview_fetcher)
     if _looks_like_partial_body(article):
         raise RuntimeError(
             f"fetch returned only framework HTML (body_chars={len(article.body_text)}, "
@@ -381,7 +400,12 @@ def _splice_user_notes(rendered: str, notes: str) -> str:
 # ---------------------------------------------------------------- fetch + parse
 
 
-def _fetch_and_parse(url: str, *, timeout: float) -> ParsedArticle:
+def _fetch_and_parse(
+    url: str,
+    *,
+    timeout: float,
+    webview_fetcher: WebViewFetcher | None = None,
+) -> ParsedArticle:
     """Fetch the article page and parse it.
 
     Dispatches to a per-source fetcher in :mod:`wxbot.fetchers` when the URL
@@ -389,12 +413,15 @@ def _fetch_and_parse(url: str, *, timeout: float) -> ParsedArticle:
     back to the generic curl + ``article``/``main`` extractor below for
     everything else (kept verbatim to avoid regressing already-working
     generic links).
+
+    ``webview_fetcher`` is forwarded to the mp.weixin fetcher; it's a no-op
+    for every other source (none of them suffer the same signed-URL throttle).
     """
     # Local import: the fetchers package imports this module (for ParsedArticle
     # / _fetch_via_curl), so we'd otherwise hit a circular import at module load.
     from .fetchers import fetch_for_url
 
-    routed = fetch_for_url(url, timeout=timeout)
+    routed = fetch_for_url(url, timeout=timeout, webview_fetcher=webview_fetcher)
     if routed is not None:
         return routed
 

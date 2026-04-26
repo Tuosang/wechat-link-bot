@@ -230,7 +230,9 @@ def test_router_dispatches_by_host(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
 
     def stub(name: str):
-        def fn(url, *, timeout):  # noqa: ANN001
+        def fn(url, *, timeout, **_kwargs):  # noqa: ANN001
+            # ``**_kwargs`` swallows webview_fetcher (only mp_weixin uses it
+            # in production; the router forwards regardless of fetcher).
             calls.append(name)
             from wxbot.obsidian_writer import ParsedArticle
 
