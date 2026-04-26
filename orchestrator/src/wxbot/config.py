@@ -57,7 +57,10 @@ class ReplyConfig:
 
     See ``wxbot.reply`` for what each field drives. Coordinates default to
     Samsung Galaxy Z Flip5 outer-screen guesses and **must** be calibrated
-    per device. Method is one of ``"clipboard"`` or ``"adbkeyboard"``.
+    per device. Method is one of ``"clipboard"``, ``"adbkeyboard"``, or
+    ``"accessibility"``. The accessibility path bypasses ADB taps entirely
+    and is the only one that works when the screen is dim (BAL kills the
+    foreground transition for the other two).
     """
 
     method: str = "clipboard"
@@ -248,9 +251,14 @@ def load_config(path: Path) -> Config:
 def _parse_reply(raw: dict) -> ReplyConfig:
     """Parse the optional ``reply:`` block. Defaults preserved when omitted."""
     method = str(raw.get("method", "clipboard")).strip()
-    if method not in ("clipboard", "adbkeyboard"):
+    # "accessibility" is the third method (APK AccessibilityService); it
+    # only works inside auto_reply (needs a WsServer + notification key)
+    # and is rejected by the CLI ``wxbot reply`` path. See reply.py +
+    # docs/REPLY_DESIGN.md.
+    if method not in ("clipboard", "adbkeyboard", "accessibility"):
         raise ValueError(
-            f"config: 'reply.method' must be 'clipboard' or 'adbkeyboard', got {method!r}"
+            "config: 'reply.method' must be 'clipboard', 'adbkeyboard', or "
+            f"'accessibility', got {method!r}"
         )
 
     def _xy(name: str, default: tuple[int, int]) -> tuple[int, int]:

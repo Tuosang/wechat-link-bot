@@ -282,6 +282,11 @@ async def send_to_current_chat(
 
     ``method`` is one of ``"clipboard"`` or ``"adbkeyboard"``. See module
     docstring for the trade-offs.
+
+    Note: ``"accessibility"`` is a third method but cannot be invoked through
+    this entry point — it requires a live ``WsServer`` handle and a
+    notification key, which the ``wxbot reply`` CLI doesn't have. Use
+    :func:`send_via_accessibility` from ``auto_reply`` instead.
     """
     if not text.strip():
         raise ValueError("reply text must be non-empty")
@@ -294,7 +299,84 @@ async def send_to_current_chat(
         )
     elif method == "adbkeyboard":
         await send_via_adbkeyboard(text, adb, coords, device_serial=device_serial)
+    elif method == "accessibility":
+        raise ValueError(
+            "method='accessibility' is only usable via auto_reply (needs a "
+            "WsServer + notification key). The CLI reply path can only use "
+            "'clipboard' or 'adbkeyboard'. See docs/REPLY_DESIGN.md."
+        )
     else:
         raise ValueError(
-            f"unknown reply method {method!r}; expected 'clipboard' or 'adbkeyboard'"
+            f"unknown reply method {method!r}; expected 'clipboard', "
+            "'adbkeyboard', or 'accessibility'"
         )
+
+
+# ----------------------------------------------------------- accessibility path
+
+
+# Default timeout for the send_text_to_chat WS request. Must accommodate the
+# APK's settle delay (~1.1s) before it queries the a11y node tree, plus a
+# margin for WeChat cold-start. 15s is generous but cheap because the APK
+# only sends a response once the action lands.
+_SEND_TEXT_TO_CHAT_TIMEOUT_S = 15.0
+
+
+async def send_via_accessibility(
+    server,  # type: ignore[no-untyped-def]  # WsServer; avoid circular import
+    notification_key: str,
+    text: str,
+    *,
+    timeout: float = _SEND_TEXT_TO_CHAT_TIMEOUT_S,
+) -> None:
+    """Drive the APK's AccessibilityService to type ``text`` into the chat
+    identified by ``notification_key`` and tap the send button.
+
+    Bypasses the BAL / focus problem the clipboard / adbkeyboard paths hit
+    when the screen is dim — the AccessibilityService operates on the live
+    AccessibilityNodeInfo tree without needing the app to come to focus.
+    Still requires the screen to be ON: rootInActiveWindow returns null
+    when the panel is folded / asleep.
+
+    Raises:
+      RuntimeError: with one of these clear hints:
+        - "accessibility_not_enabled": user hasn't granted access (open
+          Settings > Accessibility > Installed services > wxbot).
+        - "node_not_found": a11y service ran but couldn't find the input
+          field / send button (screen off, locale mismatch, layout change).
+        - "key_not_found" / "pending_intent_canceled": chat can't be opened.
+    """
+    from .ws_server import RpcError  # local import to dodge circular dep
+
+    if not text.strip():
+        raise ValueError("reply text must be non-empty")
+    try:
+        await server.send_request(
+            "send_text_to_chat",
+            {"key": notification_key, "text": text},
+            timeout=timeout,
+        )
+    except RpcError as exc:
+        if exc.code == "accessibility_not_enabled":
+            raise RuntimeError(
+                "accessibility_not_enabled: open Settings > Accessibility > "
+                "Installed services > wxbot and turn it on, then retry."
+            ) from exc
+        if exc.code == "node_not_found":
+            raise RuntimeError(
+                "node_not_found: a11y service ran but couldn't locate input "
+                "field or send button. Likely causes: screen off / folded; "
+                "WeChat layout changed; system locale not zh-CN. Check "
+                "scrcpy keep-awake is running."
+            ) from exc
+        if exc.code in ("key_not_found", "pending_intent_canceled"):
+            raise RuntimeError(
+                f"{exc.code}: PendingIntent for that chat is gone — APK "
+                "needs a fresh notification.posted to repopulate the cache."
+            ) from exc
+        raise RuntimeError(f"{exc.code}: {exc.message}") from exc
+    log.info(
+        "reply.accessibility_done",
+        chars=len(text),
+        notification_key=notification_key,
+    )

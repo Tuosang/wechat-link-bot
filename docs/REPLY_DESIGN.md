@@ -16,7 +16,7 @@
 | --- | --- | --- | --- | --- | --- |
 | A · 剪贴板 + 长按粘贴 | ✓（看剪贴板） | ✗ | 校准坐标 | 中 | **已实现** |
 | B · ADBKeyBoard IME | ✓ | ✗ | sideload + 设默认 IME | 高 | **已实现**（脚本封装） |
-| C · APK Accessibility | ✓ | ✓（理论上） | 授无障碍权限 + APK 改动 | 高（一旦做好） | **未实现**，本文档描述 |
+| C · APK Accessibility | ✓ | △（用 PendingIntent + a11y 注入；不做"按名搜聊天"） | 授无障碍权限 | 高（屏亮时） | **MVP 已实现**（method=`accessibility`） |
 
 三个方案都 **不能完全替代用户**：
 - A/B 都假设用户自己开好聊天。
@@ -93,7 +93,46 @@ Mac wxbot reply --method adbkeyboard
 
 ---
 
-## 方案 C · APK 端 Accessibility Service（未实现）
+## 方案 C · APK 端 Accessibility Service（MVP 已实现）
+
+### 当前实现的边界（2026-04-26）
+
+- **不做** "按名字搜群" / "自动滑列表" —— 仍然依赖 notification.posted 事件
+  里那条 PendingIntent 来打开聊天。所以"自动找聊天"只能找用户最近收到过通知
+  的聊天。
+- 协议入口：`send_text_to_chat` 一次请求做完三件事
+  （PendingIntent 触发 → 等 ~1.1s → a11y 注入 + 点发送）。
+  详见 `docs/PROTOCOL.md::send_text_to_chat`。
+- Mac 端入口：`config.reply.method = "accessibility"`，由 `auto_reply` 调
+  `wxbot.reply.send_via_accessibility(server, key, text)`。CLI `wxbot reply`
+  **不支持** —— 它没有 ws_server 句柄也没有 notification key。
+- APK 端文件：`apk/.../svc/WxbotAccessibilityService.kt`
+  + `res/xml/wxbot_accessibility.xml` + Manifest service 注册。
+
+### 已知前置条件 / 限制
+
+1. **屏幕必须 ON**。`rootInActiveWindow` 在屏幕物理 OFF 时返回 null，
+   表面 error code = `node_not_found`。Z Flip5 折叠 / 灭屏场景下
+   仍然需要 scrcpy 维持 wake-lock。"锁屏也能 reply" 需要叠加
+   `setShowWhenLocked` + KeyguardManager.requestDismissKeyguard，本次
+   **不做** —— 留待用户明确要求时再加。
+2. **微信 EditText 没有稳定 view-id**。我们用 `isEditable` + className 启发式
+   定位输入框。如果某次微信版本升级后输入框换成不再 forward `isEditable`
+   的自定义 View，需要更新 selector。
+3. **发送按钮按文本匹配**。默认匹配 `"发送"`（zh-CN），用 `"Send"` 兜底
+   兼容英文系统语言。其它 locale 需要在 `SEND_BUTTON_LABELS` 里加。
+4. **首次授权流程**：用户安装 APK 后必须自己进
+   `Settings → Accessibility → Installed services → wxbot bridge` 打开开关。
+   未开 → 任何 `send_text_to_chat` 请求都返回 `accessibility_not_enabled`。
+5. **真正的"自动找聊天"**（用名字搜群、滑动列表）目前没做，理由还是上面
+   说的"非高频需求"。如果未来要做，再加 `find_chat`/`tap_chat` 两个 a11y 方法。
+
+---
+
+## 方案 C （历史设计 · 已被上面 MVP 取代）
+
+> 下面的设计文档描述的是"完整自动找聊天"的理想形态，作为未来扩展的蓝图保留。
+> 当前 MVP 只实现了它的第 1 节里 `setInputText` + `tapSendButton` 部分。
 
 ### 为什么需要
 

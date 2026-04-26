@@ -37,7 +37,7 @@ import structlog
 from .adb import AdbDriver
 from .config import AutoReplyConfig, ReplyConfig
 from .obsidian_writer import ParsedArticle, summarize_for_reply
-from .reply import ReplyCoords, send_to_current_chat
+from .reply import ReplyCoords, send_to_current_chat, send_via_accessibility
 from .ws_server import NotConnectedError, RpcError, WsServer
 
 # Short timeout for open_chat — the APK's silent-drop behaviour means we
@@ -237,6 +237,33 @@ async def auto_reply_after_dispatch(
             return
         log.info("auto_reply.using_fallback_text", chars=len(final_text))
 
+    # 3a. Accessibility path: a single WS request handles open_chat-equivalent
+    #     PendingIntent fire AND text injection AND send-tap, all on the APK
+    #     side. We don't need to ensure ChattingMainUI focus (a11y operates
+    #     on rootInActiveWindow without focus), don't need to wait for the
+    #     ADB delay, and don't need a coords block. Failure modes (raised as
+    #     RuntimeError from send_via_accessibility) include
+    #     accessibility_not_enabled / node_not_found / key_not_found — each
+    #     comes with an actionable hint message.
+    if reply_cfg.method == "accessibility":
+        try:
+            await send_via_accessibility(server, notification_key, final_text)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "auto_reply.accessibility_failed",
+                error=str(exc),
+                chat_label=chat_label,
+            )
+            return
+        log.info(
+            "auto_reply.sent",
+            method="accessibility",
+            chat_type=chat_type,
+            chat_label=chat_label,
+            chars=len(final_text),
+        )
+        return
+
     # 3. Drive open_chat to focus the original thread. Two failure modes:
     #    - Explicit RpcError (key_not_found / pending_intent_canceled): the
     #      APK *did* reply, the PendingIntent really is gone — bail.
@@ -343,7 +370,39 @@ async def flush_pending_one(
         notification_key=item.notification_key,
         chars=len(item.text),
         queue_depth=len(pending),
+        method=reply_cfg.method,
     )
+
+    # Accessibility short-circuit: same single-request flow as
+    # auto_reply_after_dispatch. PendingIntent might still be cached (the
+    # APK keeps the LRU 50 deep) so re-attempts often succeed even after
+    # several minutes; if not, we drop the queue item with an
+    # actionable error message.
+    if reply_cfg.method == "accessibility":
+        try:
+            await send_via_accessibility(
+                server, item.notification_key, item.text
+            )
+        except RuntimeError as exc:
+            msg = str(exc)
+            if msg.startswith("key_not_found") or msg.startswith(
+                "pending_intent_canceled"
+            ):
+                # PI is gone — orchestrator can't recover. Drop the item.
+                auto_reply_queue.remove(item.notification_key, item.ts)
+                return f"rpc_rejected: {msg.split(':', 1)[0]}"
+            return f"send_failed: {msg}"
+        except Exception as exc:  # noqa: BLE001
+            return f"send_failed: {type(exc).__name__}: {exc}"
+        auto_reply_queue.remove(item.notification_key, item.ts)
+        log.info(
+            "auto_reply.flush_sent",
+            method="accessibility",
+            chat_label=item.chat_label,
+            chars=len(item.text),
+            remaining=len(pending) - 1,
+        )
+        return "sent"
 
     # Drive open_chat. RpcError → key is gone, drop the queue item;
     # timeout/disconnect → assume PendingIntent fired, proceed.
