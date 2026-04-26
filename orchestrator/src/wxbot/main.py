@@ -132,7 +132,16 @@ def _make_trigger_handler(
         if event.urls:
             for url in event.urls:
                 try:
-                    result = hermes_dispatch(url, ctx)
+                    # Off-load the sync dispatch (curl + Opus + write) to a
+                    # worker thread so the loop stays free. This is required
+                    # for the APK-WebView fallback in obsidian_writer to work:
+                    # that path uses run_coroutine_threadsafe(...).result() to
+                    # call back into server.send_request, which would deadlock
+                    # if dispatch were running on the loop thread itself.
+                    loop = asyncio.get_running_loop()
+                    result = await loop.run_in_executor(
+                        None, hermes_dispatch, url, ctx
+                    )
                 except Exception as exc:  # noqa: BLE001
                     log.error("hermes.dispatch_failed", url=url, error=str(exc))
                     continue
@@ -166,7 +175,11 @@ def _make_trigger_handler(
             if resolved:
                 card_ctx = {**ctx, "title": event.card_title}
                 try:
-                    result = hermes_dispatch(resolved, card_ctx)
+                    # Off-loop for the same reason as Path 1 — see comment there.
+                    loop2 = asyncio.get_running_loop()
+                    result = await loop2.run_in_executor(
+                        None, hermes_dispatch, resolved, card_ctx
+                    )
                 except Exception as exc:  # noqa: BLE001
                     log.error("hermes.dispatch_failed", url=resolved, error=str(exc))
                     return
@@ -219,7 +232,11 @@ def _make_trigger_handler(
         if resolution.url:
             card_ctx = {**ctx, "title": resolution.title, "source": resolution.source}
             try:
-                result = hermes_dispatch(resolution.url, card_ctx)
+                # Off-loop for the same reason as Path 1 — see comment there.
+                loop3 = asyncio.get_running_loop()
+                result = await loop3.run_in_executor(
+                    None, hermes_dispatch, resolution.url, card_ctx
+                )
             except Exception as exc:  # noqa: BLE001
                 log.error("hermes.dispatch_failed", url=resolution.url, error=str(exc))
                 return
@@ -244,6 +261,56 @@ async def _async_main(config: Config, *, config_dir: Path | None = None) -> None
         capture_mode=config.capture_mode,
     )
 
+    # Capture the running event loop so the (synchronous) mp.weixin fetcher
+    # can call back into ``server.send_request`` from inside a worker thread.
+    main_loop = asyncio.get_running_loop()
+
+    def _webview_fetcher_sync(url: str) -> tuple[str, str] | None:
+        """Bridge: run ``server.send_request("fetch_via_webview", ...)`` from
+        the synchronous fetcher path.
+
+        ``hermes_bridge.dispatch`` is sync and (when called from the trigger
+        handler) executes on the main event loop's thread; we cannot
+        ``loop.run_until_complete`` from there. We rely on
+        ``asyncio.run_coroutine_threadsafe``: it schedules the coroutine on
+        ``main_loop`` and blocks the *calling* thread on the resulting
+        ``concurrent.futures.Future``. That works iff the caller is NOT on
+        ``main_loop`` itself — i.e. we must always call this from a worker
+        thread (via ``loop.run_in_executor``) when invoked from async code.
+        Today ``hermes_bridge.dispatch`` is invoked synchronously from the
+        trigger handler, so we use a small ``run_in_executor`` shim there if
+        we need to keep the loop responsive (currently the dispatch IO is
+        already off-loop because curl + Anthropic are blocking, so this is
+        moot — but documenting the invariant in case it changes).
+        """
+        # 30 s overall ceiling — APK WebView default is 25 s + WS round-trip.
+        async def _coro() -> tuple[str, str] | None:
+            from .ws_server import NotConnectedError, RpcError
+
+            try:
+                data = await server.send_request(
+                    "fetch_via_webview",
+                    {"url": url},
+                    timeout=30.0,
+                )
+            except (NotConnectedError, RpcError, asyncio.TimeoutError) as exc:
+                log.warning("webview_fetcher.failed", url=url, error=str(exc))
+                return None
+            if not isinstance(data, dict):
+                return None
+            html = data.get("html")
+            final_url = data.get("final_url") or url
+            if not isinstance(html, str) or not html:
+                return None
+            return html, final_url
+
+        try:
+            future = asyncio.run_coroutine_threadsafe(_coro(), main_loop)
+            return future.result(timeout=35.0)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("webview_fetcher.bridge_failed", url=url, error=str(exc))
+            return None
+
     # Wire the Obsidian writer (no-op if vault is unset in config).
     configure_obsidian(
         vault=config.hermes.obsidian_vault,
@@ -252,6 +319,7 @@ async def _async_main(config: Config, *, config_dir: Path | None = None) -> None
         inner_vault=config.hermes.inner_obsidian_vault,
         inner_subfolder=config.hermes.inner_obsidian_subfolder,
         sensitive_keywords=config.hermes.sensitive_keywords,
+        webview_fetcher=_webview_fetcher_sync,
     )
 
     adb = AdbDriver()

@@ -11,22 +11,87 @@ dispatch on host. The actual curl call still lives in
 This file owns: WeChat-specific selectors (``h1#activity-name``,
 ``a#js_name``, ``div#js_content``) and the partial-body / error-page
 heuristics. Everything else delegates.
+
+Also owns the **APK-WebView fallback**: when curl returns the mp.weixin
+error/throttle page (~30 KB shell loading ``error-legacy.js``), we ask the
+APK to render the URL in a real Android WebView and parse that HTML
+instead. Real WebView execution carries cookies + runs the JS challenge
+mp.weixin gates non-browser clients on, so the second attempt usually
+returns the full article. See ``apk/.../svc/WebViewFetcher.kt``.
 """
 
 from __future__ import annotations
 
+import logging
+from typing import Callable
+
 from bs4 import BeautifulSoup, Tag
 
-from ..obsidian_writer import ParsedArticle, _fetch_via_curl
+from ..obsidian_writer import (
+    ParsedArticle,
+    _fetch_via_curl,
+    _looks_like_mpweixin_error,
+)
+
+logger = logging.getLogger(__name__)
+
+# Below this size, an mp.weixin response is suspect — full articles are
+# typically 200 KB+ HTML. The error/challenge page is ~32 KB. We use 50 KB
+# as a generous threshold so even a short article triggers the WebView
+# fallback (worst case: redundant successful fetch, never a regression).
+_MPWX_SUSPECT_BYTES = 50_000
 
 
 def is_mp_weixin_url(url: str) -> bool:
     return "mp.weixin.qq.com" in url
 
 
-def fetch_mp_weixin(url: str, *, timeout: float) -> ParsedArticle:
-    """Fetch + parse a WeChat public-account article."""
+def fetch_mp_weixin(
+    url: str,
+    *,
+    timeout: float,
+    webview_fetcher: Callable[[str], "tuple[str, str] | None"] | None = None,
+) -> ParsedArticle:
+    """Fetch + parse a WeChat public-account article.
+
+    When ``webview_fetcher`` is provided and the curl response looks like
+    the throttle / error page (or is suspiciously small), retry through the
+    APK-side WebView before parsing.
+    """
     html_text, final_url = _fetch_via_curl(url, timeout=timeout)
+
+    if webview_fetcher is not None and _should_use_webview_fallback(html_text):
+        logger.info(
+            "fetch_mp_weixin: curl response looks throttled "
+            "(bytes=%d, error_page=%s); trying APK WebView fallback",
+            len(html_text),
+            _looks_like_mpweixin_error(html_text),
+        )
+        try:
+            webview_result = webview_fetcher(url)
+        except Exception:  # noqa: BLE001 — never let the fallback break us
+            logger.exception("fetch_mp_weixin: webview_fetcher raised; using curl response")
+            webview_result = None
+        if webview_result is not None:
+            wv_html, wv_final_url = webview_result
+            if wv_html and not _should_use_webview_fallback(wv_html):
+                logger.info(
+                    "fetch_mp_weixin: WebView fallback succeeded "
+                    "(bytes=%d, final_url=%s)",
+                    len(wv_html),
+                    wv_final_url,
+                )
+                html_text = wv_html
+                final_url = wv_final_url or final_url
+            else:
+                logger.warning(
+                    "fetch_mp_weixin: WebView fallback also returned "
+                    "throttle-shaped HTML (bytes=%d); falling through to skeleton",
+                    len(wv_html or ""),
+                )
+        else:
+            logger.warning("fetch_mp_weixin: WebView fallback returned None")
+
     soup = BeautifulSoup(html_text, "lxml")
 
     title = (
@@ -59,6 +124,25 @@ def fetch_mp_weixin(url: str, *, timeout: float) -> ParsedArticle:
         source_label="微信公众号",
         tag="wechat-mp",
     )
+
+
+def _should_use_webview_fallback(html_text: str) -> bool:
+    """Return True iff a fresh curl response is throttle-shaped enough to
+    warrant the APK-WebView retry.
+
+    Two signals, either is sufficient:
+      * ``_looks_like_mpweixin_error`` — the canonical 32 KB error shell
+        loading ``error-legacy.js``.
+      * Short body (< ~50 KB) — partial responses we've seen when mp.weixin
+        cuts the connection mid-stream still parse but lack the article body.
+    """
+    if not html_text:
+        return True
+    if _looks_like_mpweixin_error(html_text):
+        return True
+    if len(html_text) < _MPWX_SUSPECT_BYTES:
+        return True
+    return False
 
 
 def _text_of(el: Tag | None) -> str | None:

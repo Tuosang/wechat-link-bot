@@ -28,14 +28,18 @@ from .xhs import fetch_xhs, is_xhs_url
 from .youtube import fetch_youtube, is_youtube_url
 
 
-def fetch_for_url(url: str, *, timeout: float):
+def fetch_for_url(url: str, *, timeout: float, webview_fetcher=None):
     """Route ``url`` to the right per-site fetcher.
 
     Returns a :class:`ParsedArticle` on success, or ``None`` when no fetcher
     claims the URL (caller falls back to the generic path).
+
+    ``webview_fetcher`` is the optional APK-WebView fallback used by the
+    mp.weixin fetcher when its curl response looks like a throttle / error
+    page. Other fetchers ignore it.
     """
     if is_mp_weixin_url(url):
-        return fetch_mp_weixin(url, timeout=timeout)
+        return fetch_mp_weixin(url, timeout=timeout, webview_fetcher=webview_fetcher)
     if is_youtube_url(url):
         return fetch_youtube(url, timeout=timeout)
     if is_douyin_url(url):

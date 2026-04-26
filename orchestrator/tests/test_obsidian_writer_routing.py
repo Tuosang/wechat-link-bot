@@ -29,7 +29,7 @@ def test_youtube_url_renders_with_youtube_labels(
     )
     monkeypatch.setattr(
         "wxbot.fetchers.fetch_for_url",
-        lambda url, *, timeout: fake,
+        lambda url, *, timeout, webview_fetcher=None: fake,
     )
 
     result = write_article(
@@ -60,7 +60,7 @@ def test_douyin_url_renders_with_douyin_labels(
     )
     monkeypatch.setattr(
         "wxbot.fetchers.fetch_for_url",
-        lambda url, *, timeout: fake,
+        lambda url, *, timeout, webview_fetcher=None: fake,
     )
 
     result = write_article(
@@ -89,7 +89,7 @@ def test_mp_weixin_default_labels_preserved(
     )
     monkeypatch.setattr(
         "wxbot.fetchers.fetch_for_url",
-        lambda url, *, timeout: fake,
+        lambda url, *, timeout, webview_fetcher=None: fake,
     )
     result = write_article(
         "https://mp.weixin.qq.com/s/abc",

@@ -25,7 +25,7 @@ import os
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,7 @@ def configure_obsidian(
     inner_vault: Path | None = None,
     inner_subfolder: str = "03-AI日报",
     sensitive_keywords: list[str] | None = None,
+    webview_fetcher: Callable[[str], "tuple[str, str] | None"] | None = None,
 ) -> None:
     """Configure the Obsidian write step. Pass ``vault=None`` to disable.
 
@@ -57,6 +58,12 @@ def configure_obsidian(
     ``inner_vault``/``inner_subfolder`` instead of the public ``vault``. When
     ``inner_vault`` is None but a keyword matches, the dispatcher falls back to
     the public vault with a WARNING log.
+
+    ``webview_fetcher`` is the optional APK-WebView fallback used by the
+    mp.weixin fetcher (see :mod:`wxbot.fetchers.mp_weixin`). It's a sync
+    callable ``(url) -> (html, final_url) | None`` that wraps the WS server's
+    async ``send_request("fetch_via_webview", ...)``. ``None`` keeps the
+    legacy curl-only behaviour.
     """
     global _OBSIDIAN_CONFIG
     with _OBSIDIAN_LOCK:
@@ -71,14 +78,16 @@ def configure_obsidian(
                 "inner_vault": Path(inner_vault).expanduser() if inner_vault else None,
                 "inner_subfolder": inner_subfolder,
                 "sensitive_keywords": list(sensitive_keywords) if sensitive_keywords else [],
+                "webview_fetcher": webview_fetcher,
             }
             logger.info(
                 "hermes_bridge: Obsidian write enabled, vault=%s, summarize=%s, "
-                "inner_vault=%s, sensitive_keywords=%s",
+                "inner_vault=%s, sensitive_keywords=%s, webview_fetcher=%s",
                 vault,
                 summarize,
                 inner_vault,
                 _OBSIDIAN_CONFIG["sensitive_keywords"],
+                "set" if webview_fetcher else "none",
             )
 
 
@@ -210,6 +219,7 @@ def dispatch(url: str, context: dict):
                 vault_root=vault_root,
                 subfolder=subfolder_used,
                 summarize=cfg["summarize"],
+                webview_fetcher=cfg.get("webview_fetcher"),
             )
             # Only record successful writes; skeleton/error files shouldn't
             # occupy the 24h dedup slot — let the next forward retry the fetch.

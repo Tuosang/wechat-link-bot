@@ -140,6 +140,30 @@ data class SendTextToChatResponseData(
 )
 
 /* ------------------------------------------------------------------ */
+/* fetch_via_webview (Mac -> APK request).                            */
+/* Used to bypass mp.weixin signed-URL throttling: APK loads the URL  */
+/* in a real Android WebView and returns the rendered outerHTML so    */
+/* Mac-side BeautifulSoup can parse the article body. See             */
+/* svc/WebViewFetcher.kt and orchestrator/src/wxbot/obsidian_writer.py*/
+/* (`_fetch_and_parse` fallback path).                                */
+/* ------------------------------------------------------------------ */
+
+/** Args for the `fetch_via_webview` request. */
+@Serializable
+data class FetchViaWebViewArgs(
+    @SerialName("url") val url: String,
+    /** Optional override of the APK-side timeout (default 25 s). */
+    @SerialName("timeout_ms") val timeoutMs: Long? = null,
+)
+
+/** Successful response body for `fetch_via_webview`. */
+@Serializable
+data class FetchViaWebViewResponseData(
+    @SerialName("html") val html: String,
+    @SerialName("final_url") val finalUrl: String,
+)
+
+/* ------------------------------------------------------------------ */
 /* Inbound (Mac -> APK) parsed forms.                                 */
 /* ------------------------------------------------------------------ */
 

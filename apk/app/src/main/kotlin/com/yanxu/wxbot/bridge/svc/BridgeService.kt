@@ -15,6 +15,7 @@ import com.yanxu.wxbot.bridge.BridgeApp
 import com.yanxu.wxbot.bridge.BuildConfig
 import com.yanxu.wxbot.bridge.MainActivity
 import com.yanxu.wxbot.bridge.R
+import com.yanxu.wxbot.bridge.net.FetchViaWebViewResponseData
 import com.yanxu.wxbot.bridge.net.Frames
 import com.yanxu.wxbot.bridge.net.GetClipboardResponseData
 import com.yanxu.wxbot.bridge.net.HelloData
@@ -295,6 +296,7 @@ class BridgeService : LifecycleService() {
                     "get_clipboard" -> respondGetClipboard(frame.id)
                     "open_chat" -> respondOpenChat(frame.id, frame.args)
                     "send_text_to_chat" -> respondSendTextToChat(frame.id, frame.args)
+                    "fetch_via_webview" -> respondFetchViaWebView(frame.id, frame.args)
                     else -> respondError(frame.id, "internal", "unknown cmd: ${frame.cmd}")
                 }
             }
@@ -535,6 +537,60 @@ class BridgeService : LifecycleService() {
                     data = Wire.toElement(SendTextToChatResponseData(ok = true)),
                 ).toString()
             )
+        }
+    }
+
+    /**
+     * Render `args.url` in a real Android WebView (via [WebViewFetcher]) and
+     * return the resulting outerHTML to Mac. Used as fallback when Mac-side
+     * curl gets the mp.weixin throttle/error page — a real WebView runs the
+     * JS challenge / cookie dance and mp.weixin then serves the full article.
+     *
+     * Response data shape: { html, final_url }. Errors are surfaced via the
+     * standard error envelope with codes `fetch_failed` or `timeout`. The
+     * response is sent via [sendNow] (bypassing the outbox) because it's a
+     * latency-sensitive RPC reply, like ping/open_chat.
+     */
+    private fun respondFetchViaWebView(id: String, args: JsonObject?) {
+        val url = args?.get("url")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
+        if (url.isNullOrBlank()) {
+            sendNow(
+                Frames.response(
+                    id = id,
+                    ok = false,
+                    error = Frames.errorObject("internal", "missing args.url"),
+                ).toString()
+            )
+            return
+        }
+        val timeoutMs: Long = args.get("timeout_ms")?.let {
+            (it as? kotlinx.serialization.json.JsonPrimitive)?.content?.toLongOrNull()
+        } ?: 25_000L
+
+        // Run on workScope so we don't block the inbound dispatcher coroutine.
+        // WebViewFetcher hops to the main thread internally for WebView ops.
+        workScope.launch {
+            val result = WebViewFetcher.fetchHtml(applicationContext, url, timeoutMs)
+            if (result.isSuccess) {
+                val data = Wire.toElement(
+                    FetchViaWebViewResponseData(
+                        html = result.html ?: "",
+                        finalUrl = result.finalUrl,
+                    )
+                )
+                sendNow(Frames.response(id = id, ok = true, data = data).toString())
+            } else {
+                sendNow(
+                    Frames.response(
+                        id = id,
+                        ok = false,
+                        error = Frames.errorObject(
+                            result.errorCode ?: "fetch_failed",
+                            result.errorMessage ?: "WebView fetch failed",
+                        ),
+                    ).toString()
+                )
+            }
         }
     }
 

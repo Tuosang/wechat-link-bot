@@ -282,6 +282,69 @@ Limits (also documented in `docs/REPLY_DESIGN.md`):
   redesign that swaps the EditText for a custom view without forwarding
   `isEditable` will require a selector update.
 
+### `fetch_via_webview`
+
+Renders `args.url` in a real Android WebView (via `WebViewFetcher.kt`) and
+returns the resulting HTML to the orchestrator. Used as a fallback for
+mp.weixin signed share URLs that the Mac-side curl path consistently gets
+the 32 KB error/challenge page for: a real Android WebView executes
+mp.weixin's JS challenge and carries the right cookies, so the second
+attempt usually returns the full article (200–700 KB).
+
+```json
+{
+  "id": "...",
+  "type": "request",
+  "cmd": "fetch_via_webview",
+  "ts_ms": 1777107816232,
+  "args": {
+    "url": "https://mp.weixin.qq.com/s/...?timestamp=...&signature=...",
+    "timeout_ms": 25000
+  }
+}
+```
+
+`args.timeout_ms` is optional (default 25000 on the APK side).
+
+Response on success:
+
+```json
+{
+  "id": "...",
+  "type": "response",
+  "ok": true,
+  "ts_ms": 1777107816300,
+  "data": {
+    "html": "<!doctype html><html ...> ... </html>",
+    "final_url": "https://mp.weixin.qq.com/s/abc"
+  }
+}
+```
+
+Response on failure (codes: `fetch_failed`, `timeout`):
+
+```json
+{
+  "id": "...",
+  "type": "response",
+  "ok": false,
+  "error": { "code": "timeout", "message": "WebView load timed out after 25000ms" }
+}
+```
+
+Notes:
+- The HTML payload is the WebView's `document.documentElement.outerHTML`
+  captured ~1.5 s after `onPageFinished` to let lazy-loaded body content
+  populate. Frames may carry several hundred KB of UTF-8 text — well within
+  WebSocket text-frame limits but callers should expect larger-than-usual
+  responses.
+- The APK MUST use the same User-Agent as the Mac-side curl path
+  (WeChat in-app browser UA) so mp.weixin's per-UA fingerprint stays
+  consistent — what differs is the JS execution + cookie chain.
+- This endpoint is invoked only by the Mac-side `obsidian_writer` /
+  `fetchers.mp_weixin` fallback when curl returns the throttle page; it is
+  not in the hot path of every notification.
+
 ### `get_clipboard`
 
 Returns the current clipboard text. May return `null` data if clipboard is empty or non-text.
@@ -320,6 +383,8 @@ Response:
 | `clipboard_empty` | clipboard has no text |
 | `accessibility_not_enabled` | send_text_to_chat: WxbotAccessibilityService not bound (user must grant Accessibility access) |
 | `node_not_found` | send_text_to_chat: input field or send button not located in active window (screen off / layout / locale) |
+| `fetch_failed` | fetch_via_webview: WebView load failed (network error, HTML extract failure) |
+| `timeout` | fetch_via_webview: WebView did not finish loading within the requested timeout |
 | `internal` | unhandled exception on APK side |
 
 ---
