@@ -291,6 +291,37 @@ async def _async_main(config: Config, *, config_dir: Path | None = None) -> None
     server.set_event_handler(_on_event)
     await server.start()
 
+    # Background flush loop for queued auto-replies.
+    flush_task: asyncio.Task[None] | None = None
+    if config.auto_reply.enabled and config.auto_reply.flush_interval_s > 0:
+        from .auto_reply import flush_pending_one
+        from . import auto_reply_queue
+
+        async def _flush_loop() -> None:
+            interval = config.auto_reply.flush_interval_s
+            log.info("auto_reply.flush_loop_started", interval_s=interval)
+            while True:
+                try:
+                    await asyncio.sleep(interval)
+                    if auto_reply_queue.depth() == 0:
+                        continue
+                    status = await flush_pending_one(
+                        server=server,
+                        adb=adb,
+                        reply_cfg=config.reply,
+                        delay_after_open_chat_ms=(
+                            config.auto_reply.delay_after_open_chat_ms
+                        ),
+                    )
+                    if status and status != "sent":
+                        log.debug("auto_reply.flush_skip", status=status)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("auto_reply.flush_loop_error")
+
+        flush_task = asyncio.create_task(_flush_loop(), name="auto-reply-flush")
+
     log.info(
         "wxbot.ready",
         version=__version__,
@@ -326,6 +357,12 @@ async def _async_main(config: Config, *, config_dir: Path | None = None) -> None
 
     for task in pending:
         task.cancel()
+    if flush_task is not None:
+        flush_task.cancel()
+        try:
+            await flush_task
+        except (asyncio.CancelledError, Exception):
+            pass
     await server.stop()
 
     # Surface any error from the serve task.

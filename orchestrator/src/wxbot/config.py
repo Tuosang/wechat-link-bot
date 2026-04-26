@@ -87,6 +87,14 @@ class AutoReplyConfig:
     prompt_path: Path = Path("prompts/reply_summary.md")
     vault_label: str = "X Lab 知识库"
     delay_after_open_chat_ms: int = 2000
+    # Background flush loop: when device wasn't ready at capture time
+    # (screen off / locked / BAL killed ChattingMainUI), the reply lands
+    # in ~/Documents/wxbot-inbox/auto_reply_queue.jsonl. The loop wakes
+    # every flush_interval_s and tries to send the oldest queued item;
+    # if the device still isn't ready, it leaves the queue alone and
+    # tries again next cycle. 0 disables the loop entirely (queue still
+    # accumulates; user must drain it manually).
+    flush_interval_s: int = 30
 
 
 @dataclass(frozen=True)
@@ -303,10 +311,21 @@ def _parse_auto_reply(raw: dict) -> AutoReplyConfig:
     if delay_int < 0:
         raise ValueError("config: 'auto_reply.delay_after_open_chat_ms' must be >= 0")
 
+    flush = raw.get("flush_interval_s", 30)
+    try:
+        flush_int = int(flush)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "config: 'auto_reply.flush_interval_s' must be an integer"
+        ) from exc
+    if flush_int < 0:
+        raise ValueError("config: 'auto_reply.flush_interval_s' must be >= 0 (0 disables)")
+
     return AutoReplyConfig(
         enabled=enabled,
         whitelist_chats=list(whitelist_raw),
         prompt_path=Path(prompt_path_raw),
         vault_label=vault_label,
         delay_after_open_chat_ms=delay_int,
+        flush_interval_s=flush_int,
     )

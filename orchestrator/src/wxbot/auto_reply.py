@@ -266,22 +266,26 @@ async def auto_reply_after_dispatch(
     # 4. Settle delay so ChattingMainUI has time to come to focus.
     await asyncio.sleep(auto_reply_cfg.delay_after_open_chat_ms / 1000.0)
 
-    # 4b. CRITICAL: verify the focus actually transferred to ChattingMainUI
-    #     before we inject taps + text. Skipping this check is the bug that
-    #     made earlier auto-replies look-like-success in logs but never
-    #     actually land in chat (taps go to NotificationShade / launcher,
-    #     ADBKeyBoard inject silently drops, send tap hits nothing).
+    # 4b. CRITICAL: verify focus actually transferred to ChattingMainUI
+    #     before we inject taps + text. If not (BAL killed it / screen
+    #     locked / display off), enqueue the reply so the background
+    #     flush loop in main.py can retry once the device looks ready.
     ok, why = await _ensure_chat_active(adb)
     if not ok:
-        log.warning(
-            "auto_reply.chat_not_active",
+        from . import auto_reply_queue
+
+        auto_reply_queue.append(
+            notification_key=notification_key,
+            chat_label=chat_label,
+            chat_type=chat_type,
+            text=final_text,
+            enqueued_reason=why,
+        )
+        log.info(
+            "auto_reply.enqueued_for_later",
             reason=why,
-            text_dropped=final_text[:60] + ("..." if len(final_text) > 60 else ""),
-            hint=(
-                "BAL killed the foreground transition or screen is locked. "
-                "Re-test by unlocking the phone, opening the chat, and "
-                "manually running `python -m wxbot reply --text \"...\"`."
-            ),
+            chars=len(final_text),
+            queue_depth=auto_reply_queue.depth(),
         )
         return
 
@@ -311,4 +315,93 @@ async def auto_reply_after_dispatch(
     )
 
 
-__all__ = ["auto_reply_after_dispatch", "should_auto_reply"]
+async def flush_pending_one(
+    *,
+    server: WsServer,
+    adb: AdbDriver,
+    reply_cfg: ReplyConfig,
+    delay_after_open_chat_ms: int,
+) -> str | None:
+    """Try to send the oldest queued reply. Returns a one-line status
+    string for logging ("sent", "no_pending", "device_not_ready: ...",
+    "rpc_rejected: ...", "send_failed: ..."). Never raises.
+
+    Designed to be called by a background asyncio task on a polling
+    interval. Stays cheap when the queue is empty and bails fast when
+    the device isn't ready.
+    """
+    from . import auto_reply_queue
+
+    pending = auto_reply_queue.list_pending()
+    if not pending:
+        return None  # quiet — caller decides whether to log
+
+    item = pending[0]
+    log.info(
+        "auto_reply.flush_attempt",
+        chat_label=item.chat_label,
+        notification_key=item.notification_key,
+        chars=len(item.text),
+        queue_depth=len(pending),
+    )
+
+    # Drive open_chat. RpcError → key is gone, drop the queue item;
+    # timeout/disconnect → assume PendingIntent fired, proceed.
+    try:
+        await server.send_request(
+            "open_chat", {"key": item.notification_key}, timeout=_OPEN_CHAT_TIMEOUT_S
+        )
+    except RpcError as exc:
+        log.warning(
+            "auto_reply.flush_rpc_rejected",
+            code=exc.code,
+            message=exc.message,
+            notification_key=item.notification_key,
+        )
+        # PendingIntent has been evicted from the APK's LRU cache or
+        # canceled. Drop the queue item — there's nothing we can do
+        # without a way to look up the chat.
+        auto_reply_queue.remove(item.notification_key, item.ts)
+        return f"rpc_rejected: {exc.code}"
+    except (asyncio.TimeoutError, NotConnectedError):
+        pass  # proceed; APK silent-drop is common
+    except Exception as exc:  # noqa: BLE001
+        return f"open_chat_error: {type(exc).__name__}"
+
+    await asyncio.sleep(delay_after_open_chat_ms / 1000.0)
+
+    ok, why = await _ensure_chat_active(adb)
+    if not ok:
+        return f"device_not_ready: {why}"
+
+    coords = ReplyCoords(
+        input_field_xy=reply_cfg.input_field_xy,
+        paste_button_offset=reply_cfg.paste_button_offset,
+        send_button_xy=reply_cfg.send_button_xy,
+        gesture_delay_ms=reply_cfg.gesture_delay_ms,
+    )
+    try:
+        await send_to_current_chat(
+            item.text,
+            method=reply_cfg.method,
+            coords=coords,
+            adb=adb,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"send_failed: {type(exc).__name__}: {exc}"
+
+    auto_reply_queue.remove(item.notification_key, item.ts)
+    log.info(
+        "auto_reply.flush_sent",
+        chat_label=item.chat_label,
+        chars=len(item.text),
+        remaining=len(pending) - 1,
+    )
+    return "sent"
+
+
+__all__ = [
+    "auto_reply_after_dispatch",
+    "flush_pending_one",
+    "should_auto_reply",
+]
