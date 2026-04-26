@@ -169,11 +169,30 @@ cd /Users/yanxu/wechat-link-bot/orchestrator
 set -a && source .env && set +a && PYTHONPATH=src .venv/bin/python -m wxbot --config config.yaml
 ```
 
+**auto_reply 全自动场景的启动顺序**（用户展开 Z Flip5 + 解锁过一次 + USB 接 Mac，之后不用碰手机）：
+
+```bash
+# 1. orchestrator 后台跑
+cd /Users/yanxu/wechat-link-bot/orchestrator
+set -a && source .env && set +a
+PYTHONPATH=src .venv/bin/python -m wxbot --config config.yaml &
+
+# 2. 先解锁一次手机（人在场，就一次）
+
+# 3. scrcpy 后台 hold wake-lock，让屏幕一直 ON、wxbot 任何时候都能驱动 ChattingMainUI
+./scripts/keep_phone_awake.sh &
+```
+
+scrcpy 跑着之后：
+- 任意时刻有人发卡片/链接到白名单聊天 → wxbot 入库 + Opus 短摘要 → 入 `auto_reply_queue.jsonl`
+- 后台 flush loop（每 30 s）自检 `_ensure_chat_active` → 真正 ChattingMainUI 焦点时才发
+- 用户什么都不做，bot 自动把回话发到原聊天
+
 ---
 
 ## 已知问题 / 局限
 
-1. **mp.weixin 反爬偶发**：某些公众号文章的签名 URL 持续返回 32KB 错误页（看似永久限流单 URL）。检测到后写 `status: pending-manual` 的 skeleton；用 `scripts/refresh_doc.py <md路径>` + 手动复制 canonical 链可闭环。
+1. **mp.weixin 反爬偶发**：某些公众号文章的签名 URL 持续返回 32KB 错误页（看似永久限流单 URL）。检测到后写 `status: pending-manual` 的 skeleton；同时 auto_reply 会发一条 fallback 短回话告诉用户"已捕到《xxx》卡片，但 mp.weixin 限流抓不到正文"。手动闭环：复制 canonical 链替换 frontmatter `source:` 后跑 `wxbot refresh <path>` 或 `wxbot refresh-all-pending`。**根治需要 APK 加 WebView 渲染或 Accessibility Service**（Task 待办）。
 2. **图片消息不处理**：通知文本是 `[图片]`，没有 URL 或卡片标题 → 静默跳过。未来要做需要装 OCR (`uv sync` 拉 cv2/easyocr ~1.5GB) + ADB 自动化。
 3. **私聊检测启发式**：靠 `_split_sender` 解析失败判断为私聊。如果联系人名字里含冒号会误判。MVP 可用。
 4. **WeChat 通知合并的两个层次**（2026-04-26 重新评估）：
