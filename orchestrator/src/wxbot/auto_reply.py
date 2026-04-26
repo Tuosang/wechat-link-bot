@@ -249,10 +249,26 @@ async def auto_reply_after_dispatch(
         try:
             await send_via_accessibility(server, notification_key, final_text)
         except Exception as exc:  # noqa: BLE001
-            log.warning(
-                "auto_reply.accessibility_failed",
-                error=str(exc),
+            # Most likely failure modes here are transient: a11y service is
+            # bound but rootInActiveWindow returns null (screen folded /
+            # ChattingMainUI not yet rendered) → "node_not_found"; or the
+            # WS request timed out because the APK was reconnecting after
+            # an APK reinstall. Both are recoverable later — enqueue so
+            # the flush loop can retry once the device is in shape.
+            from . import auto_reply_queue
+            err_str = str(exc) or type(exc).__name__
+            auto_reply_queue.append(
+                notification_key=notification_key,
                 chat_label=chat_label,
+                chat_type=chat_type,
+                text=final_text,
+                enqueued_reason=f"accessibility_failed: {err_str}",
+            )
+            log.warning(
+                "auto_reply.accessibility_failed_enqueued",
+                error=err_str,
+                chat_label=chat_label,
+                queue_depth=auto_reply_queue.depth(),
             )
             return
         log.info(
