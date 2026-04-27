@@ -208,3 +208,71 @@ def test_ensure_chat_active_chat_never_focused() -> None:
         ar._CHAT_FOCUS_TIMEOUT_S = orig
     assert ok is False
     assert "ChattingMainUI" in reason
+
+
+# ----------------------------- mac_applescript dispatch from auto_reply_after_dispatch
+
+
+def test_auto_reply_dispatches_to_mac_applescript(tmp_path: Path) -> None:
+    """When reply_cfg.method == 'mac_applescript', the pipeline must call
+    reply_mac.send_via_applescript(chat_label, text) and skip ADB / a11y /
+    open_chat / focus checks entirely."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from wxbot.auto_reply import auto_reply_after_dispatch
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+    from wxbot.obsidian_writer import ParsedArticle
+
+    # Set up a prompt file (auto_reply requires it for the article path).
+    prompt = tmp_path / "reply.md"
+    prompt.write_text("---\nbody {title}", encoding="utf-8")
+
+    article = ParsedArticle(
+        title="测试标题",
+        account="某公众号",
+        description=None,
+        body_text="正文内容",
+        canonical_url="https://mp.weixin.qq.com/s/abc",
+    )
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["TestChat"],
+        prompt_path=prompt,
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="mac_applescript")
+
+    server = MagicMock()
+    server.send_request = AsyncMock()
+    adb = MagicMock()
+    adb.shell = AsyncMock(return_value="")
+
+    fake_send = AsyncMock()
+
+    with patch("wxbot.auto_reply.summarize_for_reply", return_value="一句话摘要"), \
+         patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            auto_reply_after_dispatch(
+                server=server,
+                adb=adb,
+                notification_key="key123",
+                article=article,
+                context={"group": "TestChat", "sender": "TestChat", "title": "测试标题"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+                config_dir=tmp_path,
+            )
+        )
+
+    # send_via_applescript called once with chat_label=TestChat and the
+    # composed final_text (containing the summary + vault label suffix).
+    assert fake_send.await_count == 1
+    args, kwargs = fake_send.call_args
+    assert args[0] == "TestChat"
+    assert "一句话摘要" in args[1]
+    assert "X Lab" in args[1]
+
+    # The phone-side machinery must NOT be touched.
+    assert server.send_request.await_count == 0
+    assert adb.shell.await_count == 0
