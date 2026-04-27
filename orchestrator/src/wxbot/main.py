@@ -382,7 +382,7 @@ async def _async_main(config: Config, *, config_dir: Path | None = None) -> None
                         ),
                     )
                     if status and status != "sent":
-                        log.debug("auto_reply.flush_skip", status=status)
+                        log.warning("auto_reply.flush_skip", status=status)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
