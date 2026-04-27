@@ -112,7 +112,7 @@ def append(
     path = _resolve_queue_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     with _QUEUE_LOCK:
-        existing = _read_locked(path)
+        existing = _read_locked(path) if path.exists() else []
         kept = [p for p in existing if p.notification_key != notification_key]
         kept.append(item)
         _write_locked(path, kept)
