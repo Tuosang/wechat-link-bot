@@ -64,23 +64,29 @@ class WxbotAccessibilityService : AccessibilityService() {
      * send button. Returns true on success, false when the relevant nodes
      * couldn't be found or the click action was rejected by the framework.
      *
-     * Caller must have already focused ChattingMainUI on screen (typically
-     * via the same PendingIntent as `open_chat`); this method only operates
-     * on rootInActiveWindow.
+     * Caller must have already fired the cached chat PendingIntent (with
+     * BAL exemption); this method polls rootInActiveWindow for up to
+     * [POLL_TIMEOUT_MS] waiting for ChattingMainUI to actually become the
+     * active WeChat window before BFS-ing for the EditText.
+     *
+     * Why poll: on Android 13 even with the BAL fix, the transition from
+     * "PendingIntent fired" to "rootInActiveWindow is com.tencent.mm with a
+     * populated node tree" can take 600-1500 ms (cold start) and is racy
+     * — the framework may briefly report a different active window
+     * (system UI, our own MainActivity, or an in-flight transition) before
+     * settling. A one-shot BFS at a fixed delay either runs too early
+     * (root is not WeChat yet) or too late (added latency). Polling at
+     * 200 ms granularity until either we find the EditText or hit the
+     * 5 s timeout is the simplest robust answer.
      */
     fun sendTextToCurrentChat(text: String): Boolean {
-        val root = rootInActiveWindow
-        if (root == null) {
-            Log.w(TAG, "sendTextToCurrentChat: rootInActiveWindow is null (screen off / no active window)")
-            return false
-        }
-
-        // 1. Locate the chat input field.
-        val edit = findFirstEditable(root)
-        if (edit == null) {
+        // 1. Poll for an editable EditText inside a WeChat root.
+        val located = waitForChatInput()
+        if (located == null) {
             Log.w(TAG, "sendTextToCurrentChat: editable input field not found in active window")
             return false
         }
+        val (root, edit) = located
 
         // 2. Set text via ACTION_SET_TEXT. ACTION_SET_TEXT replaces the entire
         //    field contents, which is what we want — we don't append to a
@@ -101,17 +107,75 @@ class WxbotAccessibilityService : AccessibilityService() {
             return false
         }
 
-        // 3. Locate and tap the send button. Re-fetch the root because the
-        //    node tree may have re-laid-out after ACTION_SET_TEXT (the send
+        // 3. Locate and tap the send button. Prefer a fresh WeChat root in
+        //    case the node tree re-laid-out after ACTION_SET_TEXT (the send
         //    button frequently goes from disabled-grey to enabled-green
-        //    once the EditText is non-empty).
-        val rootAfter = rootInActiveWindow ?: root
+        //    once the EditText is non-empty); fall back to the same root we
+        //    found the EditText in.
+        val rootAfter = findWeChatRoot() ?: root
         val send = findFirstSendButton(rootAfter)
         if (send == null) {
             Log.w(TAG, "sendTextToCurrentChat: send button not found")
             return false
         }
         return send.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    /**
+     * Poll [rootInActiveWindow] every [POLL_INTERVAL_MS] until either:
+     *   - we land on a com.tencent.mm root containing an editable
+     *     EditText (success — return root + edit), or
+     *   - we exceed [POLL_TIMEOUT_MS] (return null).
+     *
+     * Also tries [getWindows] as a fallback near the deadline: if the
+     * active window keeps reporting something other than WeChat (system
+     * UI overlay, in-flight transition), walk the window list looking for
+     * a WeChat window we can BFS instead.
+     *
+     * Runs synchronously on whatever coroutine BridgeService.workScope
+     * scheduled us on (Dispatchers.IO). [Thread.sleep] is fine there —
+     * we are not on the main thread, and the AccessibilityService
+     * framework uses its own threads for callbacks.
+     */
+    private fun waitForChatInput(): Pair<AccessibilityNodeInfo, AccessibilityNodeInfo>? {
+        val deadline = System.currentTimeMillis() + POLL_TIMEOUT_MS
+        while (System.currentTimeMillis() < deadline) {
+            val root = findWeChatRoot()
+            if (root != null) {
+                val edit = findFirstEditable(root)
+                if (edit != null) return root to edit
+            }
+            try {
+                Thread.sleep(POLL_INTERVAL_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+        }
+        return null
+    }
+
+    /**
+     * Best-effort WeChat-aware root locator. Tries [rootInActiveWindow]
+     * first (fast path), then falls back to walking [getWindows] for a
+     * com.tencent.mm window. Returns null when WeChat is not currently
+     * represented in the a11y tree.
+     */
+    private fun findWeChatRoot(): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        if (active != null && active.packageName?.toString() == WECHAT_PKG) {
+            return active
+        }
+        // Fallback: rootInActiveWindow may briefly point at SystemUI / our
+        // own activity / an empty transition window even though WeChat is
+        // already laid out underneath. getWindows() returns every window
+        // the service can see; pick the topmost com.tencent.mm one.
+        val windows = try { windows } catch (_: Throwable) { null } ?: return null
+        for (w in windows) {
+            val r = w?.root ?: continue
+            if (r.packageName?.toString() == WECHAT_PKG) return r
+        }
+        return null
     }
 
     /**
@@ -177,6 +241,9 @@ class WxbotAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "WxbotA11y"
 
+        /** WeChat application package — used to validate the active window. */
+        private const val WECHAT_PKG = "com.tencent.mm"
+
         /**
          * Label candidates for the send button. Default WeChat (zh-CN) shows
          * "发送"; we keep "Send" as a defensive English fallback in case the
@@ -188,6 +255,21 @@ class WxbotAccessibilityService : AccessibilityService() {
 
         /** Hard cap on tree-walk steps to prevent runaway BFS on giant lists. */
         private const val MAX_NODES = 2000
+
+        /**
+         * How long to keep polling rootInActiveWindow for a WeChat
+         * ChattingMainUI to settle after the PendingIntent fires. 5 s is
+         * comfortably above the worst-case cold-start observed (~1.5 s)
+         * and well below the Mac-side request timeout (default 15 s).
+         */
+        private const val POLL_TIMEOUT_MS = 5000L
+
+        /**
+         * Polling interval. 200 ms is fast enough that a typical 600-1000 ms
+         * settle wastes at most one extra interval, and slow enough to
+         * avoid hot-spinning the AccessibilityService thread.
+         */
+        private const val POLL_INTERVAL_MS = 200L
 
         @Volatile
         var instance: WxbotAccessibilityService? = null
