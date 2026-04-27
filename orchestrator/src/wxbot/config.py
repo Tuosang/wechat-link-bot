@@ -57,10 +57,12 @@ class ReplyConfig:
 
     See ``wxbot.reply`` for what each field drives. Coordinates default to
     Samsung Galaxy Z Flip5 outer-screen guesses and **must** be calibrated
-    per device. Method is one of ``"clipboard"``, ``"adbkeyboard"``, or
-    ``"accessibility"``. The accessibility path bypasses ADB taps entirely
-    and is the only one that works when the screen is dim (BAL kills the
-    foreground transition for the other two).
+    per device. Method is one of ``"clipboard"``, ``"adbkeyboard"``,
+    ``"accessibility"``, or ``"mac_applescript"``. The accessibility path
+    bypasses ADB taps entirely and is the only one that works when the
+    screen is dim (BAL kills the foreground transition for the other two).
+    The mac_applescript path drives WeChat for Mac directly and ignores
+    all phone-side fields (coords, gesture_delay_ms).
     """
 
     method: str = "clipboard"
@@ -255,10 +257,12 @@ def _parse_reply(raw: dict) -> ReplyConfig:
     # only works inside auto_reply (needs a WsServer + notification key)
     # and is rejected by the CLI ``wxbot reply`` path. See reply.py +
     # docs/REPLY_DESIGN.md.
-    if method not in ("clipboard", "adbkeyboard", "accessibility"):
+    # "mac_applescript" drives WeChat for Mac directly and bypasses the
+    # phone entirely (see reply_mac.py).
+    if method not in ("clipboard", "adbkeyboard", "accessibility", "mac_applescript"):
         raise ValueError(
-            "config: 'reply.method' must be 'clipboard', 'adbkeyboard', or "
-            f"'accessibility', got {method!r}"
+            "config: 'reply.method' must be 'clipboard', 'adbkeyboard', "
+            f"'accessibility', or 'mac_applescript', got {method!r}"
         )
 
     def _xy(name: str, default: tuple[int, int]) -> tuple[int, int]:
