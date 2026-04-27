@@ -38,6 +38,7 @@ from .adb import AdbDriver
 from .config import AutoReplyConfig, ReplyConfig
 from .obsidian_writer import ParsedArticle, summarize_for_reply
 from .reply import ReplyCoords, send_to_current_chat, send_via_accessibility
+from .reply_mac import send_via_applescript
 from .ws_server import NotConnectedError, RpcError, WsServer
 
 # Short timeout for open_chat — the APK's silent-drop behaviour means we
@@ -237,6 +238,41 @@ async def auto_reply_after_dispatch(
             return
         log.info("auto_reply.using_fallback_text", chars=len(final_text))
 
+    # 3z. Mac AppleScript path: bypass the phone entirely. Drives WeChat
+    #     for Mac via osascript. We don't touch ADB / a11y / open_chat /
+    #     coords / focus checks — WeChat for Mac handles its own search,
+    #     selection, and send. Failure ⇒ enqueue (same as a11y) so the
+    #     flush loop can retry once WeChat is up / Automation permission
+    #     is granted.
+    if reply_cfg.method == "mac_applescript":
+        try:
+            await send_via_applescript(chat_label, final_text)
+        except Exception as exc:  # noqa: BLE001
+            from . import auto_reply_queue
+            err_str = str(exc) or type(exc).__name__
+            auto_reply_queue.append(
+                notification_key=notification_key,
+                chat_label=chat_label,
+                chat_type=chat_type,
+                text=final_text,
+                enqueued_reason=f"mac_applescript_failed: {err_str}",
+            )
+            log.warning(
+                "auto_reply.mac_applescript_failed_enqueued",
+                error=err_str,
+                chat_label=chat_label,
+                queue_depth=auto_reply_queue.depth(),
+            )
+            return
+        log.info(
+            "auto_reply.sent",
+            method="mac_applescript",
+            chat_type=chat_type,
+            chat_label=chat_label,
+            chars=len(final_text),
+        )
+        return
+
     # 3a. Accessibility path: a single WS request handles open_chat-equivalent
     #     PendingIntent fire AND text injection AND send-tap, all on the APK
     #     side. We don't need to ensure ChattingMainUI focus (a11y operates
@@ -388,6 +424,25 @@ async def flush_pending_one(
         queue_depth=len(pending),
         method=reply_cfg.method,
     )
+
+    # Mac AppleScript short-circuit. No phone interaction at all — just
+    # try the osascript send. On wechat_not_running / Automation permission
+    # denial we keep the item in the queue (recoverable). Other failures
+    # we also keep — the user may want to inspect rather than auto-drop.
+    if reply_cfg.method == "mac_applescript":
+        try:
+            await send_via_applescript(item.chat_label, item.text)
+        except Exception as exc:  # noqa: BLE001
+            return f"send_failed: {type(exc).__name__}: {exc}"
+        auto_reply_queue.remove(item.notification_key, item.ts)
+        log.info(
+            "auto_reply.flush_sent",
+            method="mac_applescript",
+            chat_label=item.chat_label,
+            chars=len(item.text),
+            remaining=len(pending) - 1,
+        )
+        return "sent"
 
     # Accessibility short-circuit: same single-request flow as
     # auto_reply_after_dispatch. PendingIntent might still be cached (the
