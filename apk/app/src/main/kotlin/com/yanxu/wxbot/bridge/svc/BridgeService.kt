@@ -1,11 +1,13 @@
 package com.yanxu.wxbot.bridge.svc
 
+import android.app.ActivityOptions
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.util.Log
 import androidx.core.app.NotificationCompat
@@ -346,6 +348,48 @@ class BridgeService : LifecycleService() {
         sendNow(Frames.response(id = id, ok = true, data = data).toString())
     }
 
+    /**
+     * fix(BAL): build the ActivityOptions bundle granting the launched
+     * Activity a background-activity-start exemption. Android 13 (API 33)
+     * and above gate Activity launches from background callers; without an
+     * explicit BAL token the WeChat ChattingMainUI is started but
+     * immediately hits WindowStopped + viewVisibility=GONE before our
+     * AccessibilityService can BFS for the EditText.
+     *
+     * API tiers:
+     *   - API 34+ (UpsideDownCake): use the new
+     *     setPendingIntentBackgroundActivityStartMode(
+     *       MODE_BACKGROUND_ACTIVITY_START_ALLOWED).
+     *   - API 33 (Tiramisu): use the older
+     *     setPendingIntentBackgroundActivityLaunchAllowed(true) — the
+     *     same flag, just before the rename.
+     *   - API < 33: no options bundle (BAL was not yet enforced this way).
+     *
+     * Returns null when no exemption bundle is needed so callers can pass
+     * null straight into PendingIntent.send().
+     */
+    private fun balExemptionOptions(): Bundle? {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+                ActivityOptions.makeBasic()
+                    .setPendingIntentBackgroundActivityStartMode(
+                        ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+                    )
+                    .toBundle()
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                // setPendingIntentBackgroundActivityLaunchAllowed returns
+                // void on API 33 (the API 34 rename returns ActivityOptions
+                // for chaining), so we mutate then toBundle() separately.
+                @Suppress("DEPRECATION")
+                ActivityOptions.makeBasic().apply {
+                    setPendingIntentBackgroundActivityLaunchAllowed(true)
+                }.toBundle()
+            }
+            else -> null
+        }
+    }
+
     private fun respondOpenChat(id: String, args: JsonObject?) {
         val key = args?.get("key")?.let { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }
         if (key.isNullOrEmpty()) {
@@ -392,7 +436,16 @@ class BridgeService : LifecycleService() {
             val fillIn = Intent().apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            pi.send(this@BridgeService, 0, fillIn)
+            // fix(BAL): on Android 13+ pass an ActivityOptions bundle
+            // granting the launch a BAL exemption, otherwise WeChat
+            // ChattingMainUI stops immediately after start (we observed
+            // WindowStopped + viewVisibility=GONE in logs).
+            val opts = balExemptionOptions()
+            if (opts != null) {
+                pi.send(this@BridgeService, 0, fillIn, null, null, null, opts)
+            } else {
+                pi.send(this@BridgeService, 0, fillIn)
+            }
             sendNow(Frames.response(id = id, ok = true, data = JsonNull).toString())
         } catch (e: PendingIntent.CanceledException) {
             PendingIntentCache.remove(key)
@@ -470,7 +523,16 @@ class BridgeService : LifecycleService() {
         //    response frame (and we own this id).
         try {
             val fillIn = Intent().apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-            pi.send(this@BridgeService, 0, fillIn)
+            // fix(BAL): same exemption story as respondOpenChat — without
+            // this on Android 13+, ChattingMainUI is created and then
+            // immediately stopped before the AccessibilityService can
+            // BFS rootInActiveWindow.
+            val opts = balExemptionOptions()
+            if (opts != null) {
+                pi.send(this@BridgeService, 0, fillIn, null, null, null, opts)
+            } else {
+                pi.send(this@BridgeService, 0, fillIn)
+            }
         } catch (e: PendingIntent.CanceledException) {
             PendingIntentCache.remove(key)
             sendNow(
