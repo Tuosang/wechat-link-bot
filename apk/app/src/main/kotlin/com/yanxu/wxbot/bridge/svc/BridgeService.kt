@@ -781,13 +781,14 @@ class BridgeService : LifecycleService() {
         private const val TAG = "BridgeService"
         private const val FG_NOTIFICATION_ID = 0xB1D
 
-        // Time to wait between firing the PendingIntent and asking the
-        // AccessibilityService to grab rootInActiveWindow. Empirically
-        // ChattingMainUI takes 800-1200 ms to render its input pane on
-        // a Z Flip5; 1100 ms is a conservative middle that also accounts for
-        // the cold-start case where WeChat itself wasn't already running.
-        // Keep this less than the Mac-side request timeout (default 15s).
-        private const val SEND_TEXT_SETTLE_MS = 1100L
+        // Brief initial wait between firing the PendingIntent and handing
+        // off to WxbotAccessibilityService. The a11y service now polls
+        // rootInActiveWindow internally up to 5 s for ChattingMainUI to
+        // settle, so this value just covers the absolute floor (Activity
+        // not yet attached to WindowManager → rootInActiveWindow returns
+        // null/MainActivity). 200 ms is enough to skip the very first
+        // racy frame and lets the polling loop take it from there.
+        private const val SEND_TEXT_SETTLE_MS = 200L
         const val ACTION_ENQUEUE = "com.yanxu.wxbot.bridge.action.ENQUEUE"
         const val ACTION_STOP = "com.yanxu.wxbot.bridge.action.STOP"
         const val EXTRA_FRAME = "frame"
