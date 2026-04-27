@@ -73,6 +73,23 @@ def test_should_use_webview_fallback_treats_empty_as_throttled() -> None:
     assert mp_weixin._should_use_webview_fallback("") is True
 
 
+def test_should_use_webview_fallback_recognises_empty_body_shell() -> None:
+    """Large HTML with empty #js_content — mp.weixin's JS-gated shell.
+    Slips past the 50 KB size check; only the body-extraction fallback
+    catches it."""
+    shell = (
+        "<html><head>"
+        "<meta property='og:title' content='被 JS 网关挡住的文章'>"
+        "</head><body>"
+        "<h1 id='activity-name'>被 JS 网关挡住的文章</h1>"
+        "<div id='js_content'></div>"
+        "</body></html>"
+    ) + ("<!-- pad -->" * 5000)  # >> 50 KB total
+    assert len(shell) > 50_000
+    assert mp_weixin._should_use_webview_fallback(shell) is True
+    assert mp_weixin._webview_fallback_reason(shell) == "empty_body"
+
+
 # ---------------------------------------------------------------- fetcher
 
 

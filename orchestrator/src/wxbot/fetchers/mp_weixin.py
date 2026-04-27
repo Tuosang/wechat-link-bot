@@ -22,9 +22,9 @@ returns the full article. See ``apk/.../svc/WebViewFetcher.kt``.
 
 from __future__ import annotations
 
-import logging
 from typing import Callable
 
+import structlog
 from bs4 import BeautifulSoup, Tag
 
 from ..obsidian_writer import (
@@ -33,13 +33,20 @@ from ..obsidian_writer import (
     _looks_like_mpweixin_error,
 )
 
-logger = logging.getLogger(__name__)
+log = structlog.get_logger(__name__)
 
 # Below this size, an mp.weixin response is suspect — full articles are
 # typically 200 KB+ HTML. The error/challenge page is ~32 KB. We use 50 KB
 # as a generous threshold so even a short article triggers the WebView
 # fallback (worst case: redundant successful fetch, never a regression).
 _MPWX_SUSPECT_BYTES = 50_000
+
+# Body-text floor used to detect the "100 KB legitimate-looking shell with
+# empty #js_content" failure mode mp.weixin started returning in 2026 —
+# the HTML is large enough to slip past the size check but the article
+# body is gated behind a JS challenge that curl can't run. A real
+# article body is several thousand characters minimum.
+_MPWX_MIN_BODY_CHARS = 200
 
 
 def is_mp_weixin_url(url: str) -> bool:
@@ -54,43 +61,45 @@ def fetch_mp_weixin(
 ) -> ParsedArticle:
     """Fetch + parse a WeChat public-account article.
 
-    When ``webview_fetcher`` is provided and the curl response looks like
-    the throttle / error page (or is suspiciously small), retry through the
-    APK-side WebView before parsing.
+    When ``webview_fetcher`` is provided and either the curl response looks
+    throttle-shaped *or* the parsed body is suspiciously short, retry
+    through the APK-side WebView before returning.
     """
     html_text, final_url = _fetch_via_curl(url, timeout=timeout)
 
-    if webview_fetcher is not None and _should_use_webview_fallback(html_text):
-        logger.info(
-            "fetch_mp_weixin: curl response looks throttled "
-            "(bytes=%d, error_page=%s); trying APK WebView fallback",
-            len(html_text),
-            _looks_like_mpweixin_error(html_text),
-        )
-        try:
-            webview_result = webview_fetcher(url)
-        except Exception:  # noqa: BLE001 — never let the fallback break us
-            logger.exception("fetch_mp_weixin: webview_fetcher raised; using curl response")
-            webview_result = None
-        if webview_result is not None:
-            wv_html, wv_final_url = webview_result
-            if wv_html and not _should_use_webview_fallback(wv_html):
-                logger.info(
-                    "fetch_mp_weixin: WebView fallback succeeded "
-                    "(bytes=%d, final_url=%s)",
-                    len(wv_html),
-                    wv_final_url,
-                )
-                html_text = wv_html
-                final_url = wv_final_url or final_url
+    if webview_fetcher is not None:
+        reason = _webview_fallback_reason(html_text)
+        if reason is not None:
+            log.info(
+                "fetch_mp_weixin.webview_fallback_attempted",
+                bytes=len(html_text),
+                reason=reason,
+                url=url,
+            )
+            try:
+                webview_result = webview_fetcher(url)
+            except Exception as exc:  # noqa: BLE001 — never let fallback break us
+                log.warning("fetch_mp_weixin.webview_fetcher_raised", error=str(exc))
+                webview_result = None
+            if webview_result is not None:
+                wv_html, wv_final_url = webview_result
+                wv_reason = _webview_fallback_reason(wv_html or "")
+                if wv_html and wv_reason is None:
+                    log.info(
+                        "fetch_mp_weixin.webview_fallback_succeeded",
+                        bytes=len(wv_html),
+                        final_url=wv_final_url,
+                    )
+                    html_text = wv_html
+                    final_url = wv_final_url or final_url
+                else:
+                    log.warning(
+                        "fetch_mp_weixin.webview_fallback_still_thin",
+                        bytes=len(wv_html or ""),
+                        reason=wv_reason,
+                    )
             else:
-                logger.warning(
-                    "fetch_mp_weixin: WebView fallback also returned "
-                    "throttle-shaped HTML (bytes=%d); falling through to skeleton",
-                    len(wv_html or ""),
-                )
-        else:
-            logger.warning("fetch_mp_weixin: WebView fallback returned None")
+                log.warning("fetch_mp_weixin.webview_fallback_returned_none")
 
     soup = BeautifulSoup(html_text, "lxml")
 
@@ -107,13 +116,7 @@ def fetch_mp_weixin(
     )
     description = _meta_content(soup, "description") or _meta_content(soup, "og:description")
 
-    body_el = (
-        soup.select_one("div#js_content")
-        or soup.select_one("article")
-        or soup.select_one("main")
-        or soup.select_one(".rich_media_content")
-    )
-    body_text = body_el.get_text("\n", strip=True) if body_el else html_text[:5000]
+    body_text = _extract_body_text(soup) or html_text[:5000]
 
     return ParsedArticle(
         title=title.strip(),
@@ -126,23 +129,51 @@ def fetch_mp_weixin(
     )
 
 
-def _should_use_webview_fallback(html_text: str) -> bool:
-    """Return True iff a fresh curl response is throttle-shaped enough to
-    warrant the APK-WebView retry.
+def _extract_body_text(soup: BeautifulSoup) -> str:
+    """Pull the article body from a parsed mp.weixin doc.
 
-    Two signals, either is sufficient:
-      * ``_looks_like_mpweixin_error`` — the canonical 32 KB error shell
-        loading ``error-legacy.js``.
-      * Short body (< ~50 KB) — partial responses we've seen when mp.weixin
-        cuts the connection mid-stream still parse but lack the article body.
+    Returns "" when no body container is present or when the container is
+    empty (mp.weixin's JS-gated shell). Distinct from the curl-stage check
+    because the gated shell can be large enough to pass the size threshold.
+    """
+    body_el = (
+        soup.select_one("div#js_content")
+        or soup.select_one("article")
+        or soup.select_one("main")
+        or soup.select_one(".rich_media_content")
+    )
+    if body_el is None:
+        return ""
+    return body_el.get_text("\n", strip=True)
+
+
+def _webview_fallback_reason(html_text: str) -> str | None:
+    """If a curl-stage HTML payload should trigger the APK-WebView retry,
+    return a short reason string; otherwise return ``None``.
+
+    Three signals, any one is sufficient:
+      * empty / missing payload
+      * 32 KB error shell (loads ``error-legacy.js``)
+      * body container empty or shorter than ``_MPWX_MIN_BODY_CHARS``
+        (the JS-gated shell — large HTML, no article)
+      * total HTML smaller than ``_MPWX_SUSPECT_BYTES`` (truncated stream)
     """
     if not html_text:
-        return True
+        return "empty_response"
     if _looks_like_mpweixin_error(html_text):
-        return True
+        return "error_shell"
     if len(html_text) < _MPWX_SUSPECT_BYTES:
-        return True
-    return False
+        return "small_response"
+
+    body_text = _extract_body_text(BeautifulSoup(html_text, "lxml"))
+    if len(body_text) < _MPWX_MIN_BODY_CHARS:
+        return "empty_body"
+    return None
+
+
+def _should_use_webview_fallback(html_text: str) -> bool:
+    """Backwards-compatible wrapper around :func:`_webview_fallback_reason`."""
+    return _webview_fallback_reason(html_text) is not None
 
 
 def _text_of(el: Tag | None) -> str | None:
