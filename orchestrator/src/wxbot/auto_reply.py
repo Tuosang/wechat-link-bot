@@ -29,6 +29,7 @@ pending_intent_canceled) as fatal and bails out of the reply.
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import Any
 
@@ -122,6 +123,26 @@ def _fallback_reply_text(
     return (
         f"已捕到《{short_title}》卡片，但 mp.weixin 限流抓不到正文，"
         f"等会儿手动 refresh 一下。已登记到 {vault_label}"
+    )
+
+
+def _no_match_reply_text(*, title: str | None, reason: str) -> str | None:
+    """Compose a receipt reply for the case where Sogou couldn't resolve
+    the card to an article URL (no_match / sogou_blocked / no_card_detected
+    / ocr_empty). Returns ``None`` if we have no title to reference at all
+    (e.g. screenshot path bailed before extracting a title).
+
+    ``reason`` is the CardResolution.reason or "no_match" for the title-only
+    path; it's surfaced verbatim in the message so the human reader knows
+    which failure mode hit.
+    """
+    title = (title or "").strip()
+    if not title:
+        return None
+    short_title = title[:40] + "…" if len(title) > 40 else title
+    return (
+        f"已捕到《{short_title}》卡片，但找不到正文链接（{reason}），"
+        f"请补 URL 后我再处理"
     )
 
 
@@ -394,6 +415,223 @@ async def auto_reply_after_dispatch(
     )
 
 
+async def send_no_match_receipt(
+    *,
+    title: str | None,
+    reason: str,
+    notification_key: str | None,
+    context: dict[str, Any],
+    auto_reply_cfg: AutoReplyConfig,
+    reply_cfg: ReplyConfig,
+) -> None:
+    """Send a short receipt when Sogou couldn't resolve a card to an article
+    URL. Same gating as the main auto-reply path (whitelist + enabled). Only
+    the mac_applescript send path is supported here — the other reply
+    methods are deprecated (see CLAUDE.md §7) and would need open_chat,
+    which has no key for the no-match path anyway when the OCR fallback
+    bailed before dispatching.
+    """
+    allow, why = should_auto_reply(auto_reply_cfg, context)
+    if not allow:
+        log.debug("auto_reply.no_match_skip", reason=why)
+        return
+
+    text = _no_match_reply_text(title=title, reason=reason)
+    if not text:
+        log.info("auto_reply.no_match_skip_no_title", reason=reason)
+        return
+
+    chat_type, chat_label = _resolve_chat_label(context)
+
+    if reply_cfg.method != "mac_applescript":
+        log.info(
+            "auto_reply.no_match_skip_unsupported_method",
+            method=reply_cfg.method,
+            note="receipt only implemented for mac_applescript",
+        )
+        return
+
+    try:
+        await send_via_applescript(chat_label, text)
+    except Exception as exc:  # noqa: BLE001
+        from . import auto_reply_queue
+        err_str = str(exc) or type(exc).__name__
+        # No notification_key (Sogou bailed before open_chat) means we
+        # can't dedupe the queue entry by key. Fall back to a synthetic
+        # key derived from chat + title so re-fires don't multiply.
+        synthetic_key = notification_key or f"no_match::{chat_label}::{title or ''}"
+        auto_reply_queue.append(
+            notification_key=synthetic_key,
+            chat_label=chat_label,
+            chat_type=chat_type,
+            text=text,
+            enqueued_reason=f"no_match_mac_applescript_failed: {err_str}",
+        )
+        log.warning(
+            "auto_reply.no_match_failed_enqueued",
+            error=err_str,
+            chat_label=chat_label,
+            reason=reason,
+        )
+        return
+
+    log.info(
+        "auto_reply.no_match_sent",
+        chat_type=chat_type,
+        chat_label=chat_label,
+        reason=reason,
+        chars=len(text),
+    )
+
+
+_PLAIN_TEXT_PROMPT = (
+    "你是 wxbot，正在和「{chat_label}」私聊。对方刚发来一条消息：\n"
+    "「{message_text}」\n\n"
+    "请用一句话（**40 字以内中文**）友好、自然地回应。要求：\n"
+    "- 直接回话，不要写「收到」「好的」之类的客套套话\n"
+    "- 不要 markdown / bullet / 引号包裹\n"
+    "- 句末不要加句号\n"
+    "- 如果对方在问问题就直接答；在闲聊就接话；在汇报就回应"
+)
+
+
+def _compose_plain_text_reply(
+    *, message_text: str, chat_label: str, sender: str | None
+) -> str | None:
+    """Call Opus once to generate a short conversational reply for a plain
+    text DM. Returns ``None`` if the SDK / credentials are unavailable so
+    the caller can fall back to a hardcoded receipt instead of staying
+    silent."""
+    auth_token = os.environ.get("ANTHROPIC_AUTH_TOKEN")
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not auth_token and not api_key:
+        return None
+    try:
+        import anthropic
+    except ImportError:
+        log.info("auto_reply.plain_text.anthropic_sdk_missing")
+        return None
+
+    # Trim very long incoming messages to keep the prompt cheap. Plain-text
+    # DMs are typically short anyway; this is a guardrail.
+    excerpt = message_text.strip()[:600]
+    user_prompt = _PLAIN_TEXT_PROMPT.format(
+        chat_label=chat_label,
+        message_text=excerpt,
+    )
+
+    client_kwargs: dict[str, object] = {}
+    if auth_token:
+        client_kwargs["auth_token"] = auth_token
+    base_url = os.environ.get("ANTHROPIC_BASE_URL")
+    if base_url:
+        client_kwargs["base_url"] = base_url
+    timeout_ms = int(os.environ.get("API_TIMEOUT_MS", "60000"))
+    client_kwargs["timeout"] = timeout_ms / 1000.0
+
+    model = (
+        os.environ.get("WXBOT_REPLY_SUMMARY_MODEL")
+        or os.environ.get("WXBOT_SUMMARY_MODEL")
+        or os.environ.get("ANTHROPIC_DEFAULT_OPUS_MODEL")
+        or "claude-opus-4-7"
+    )
+
+    try:
+        client = anthropic.Anthropic(**client_kwargs)  # type: ignore[arg-type]
+        msg = client.messages.create(
+            model=model,
+            max_tokens=120,
+            messages=[{"role": "user", "content": user_prompt}],
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("auto_reply.plain_text.opus_call_failed", error=str(exc))
+        return None
+
+    if not msg.content:
+        return None
+    parts: list[str] = []
+    for block in msg.content:
+        text = getattr(block, "text", None)
+        if text:
+            parts.append(text)
+    out = "\n".join(parts).strip() or None
+    if out:
+        # Strip trailing punctuation per prompt instruction. Also drop any
+        # accidental wrapping quotes the model adds despite the prompt.
+        out = out.rstrip("。.！!？?；;").strip("「」\"'")
+    return out
+
+
+async def auto_reply_plain_text(
+    *,
+    message_text: str,
+    context: dict[str, Any],
+    auto_reply_cfg: AutoReplyConfig,
+    reply_cfg: ReplyConfig,
+) -> None:
+    """Reply to a plain-text DM with a short Opus-generated message.
+
+    No notification_key needed — we don't drive open_chat (the mac
+    AppleScript path doesn't need it; the chat is already focused on
+    Mac WeChat by virtue of the message arriving). Best-effort: silent
+    skip if Opus fails AND there's no fallback chat-label, otherwise
+    falls back to a hardcoded "收到 ✓".
+    """
+    allow, why = should_auto_reply(auto_reply_cfg, context)
+    if not allow:
+        log.debug("auto_reply.plain_text_skip", reason=why)
+        return
+
+    if reply_cfg.method != "mac_applescript":
+        log.info(
+            "auto_reply.plain_text_skip_unsupported_method",
+            method=reply_cfg.method,
+            note="plain-text reply only implemented for mac_applescript",
+        )
+        return
+
+    chat_type, chat_label = _resolve_chat_label(context)
+    sender = (context.get("sender") or "").strip() or None
+
+    # Compose via Opus; on failure fall back to a hardcoded receipt so the
+    # user at least gets confirmation that the bot is alive.
+    composed = _compose_plain_text_reply(
+        message_text=message_text, chat_label=chat_label, sender=sender
+    )
+    final_text = composed if composed else "收到 ✓"
+
+    try:
+        await send_via_applescript(chat_label, final_text)
+    except Exception as exc:  # noqa: BLE001
+        from . import auto_reply_queue
+        err_str = str(exc) or type(exc).__name__
+        # Synthetic key from chat + first 40 chars of message — keeps the
+        # queue from growing unboundedly when WeChat is closed and the user
+        # spams DMs.
+        synthetic_key = f"plain_text::{chat_label}::{message_text[:40]}"
+        auto_reply_queue.append(
+            notification_key=synthetic_key,
+            chat_label=chat_label,
+            chat_type=chat_type,
+            text=final_text,
+            enqueued_reason=f"plain_text_mac_applescript_failed: {err_str}",
+        )
+        log.warning(
+            "auto_reply.plain_text_failed_enqueued",
+            error=err_str,
+            chat_label=chat_label,
+        )
+        return
+
+    log.info(
+        "auto_reply.plain_text_sent",
+        chat_type=chat_type,
+        chat_label=chat_label,
+        chars=len(final_text),
+        used_opus=composed is not None,
+    )
+
+
 async def flush_pending_one(
     *,
     server: WsServer,
@@ -532,6 +770,8 @@ async def flush_pending_one(
 
 __all__ = [
     "auto_reply_after_dispatch",
+    "auto_reply_plain_text",
     "flush_pending_one",
+    "send_no_match_receipt",
     "should_auto_reply",
 ]

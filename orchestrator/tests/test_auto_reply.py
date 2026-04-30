@@ -128,6 +128,40 @@ def test_fallback_reply_text_no_title_returns_none() -> None:
     assert _fallback_reply_text(title="   ", vault_label="X Lab") is None
 
 
+# --------------------------------------------------------- no-match receipt text
+
+
+from wxbot.auto_reply import _no_match_reply_text
+
+
+def test_no_match_reply_text_with_title() -> None:
+    out = _no_match_reply_text(title="Z Potentials 周报", reason="no_match")
+    assert out is not None
+    assert "Z Potentials 周报" in out
+    assert "找不到正文链接" in out
+    assert "no_match" in out
+
+
+def test_no_match_reply_text_truncates_long_title() -> None:
+    long = "标题" * 30  # 60 CJK chars
+    out = _no_match_reply_text(title=long, reason="no_match")
+    assert out is not None
+    assert "…" in out
+    assert "标题" * 40 not in out
+
+
+def test_no_match_reply_text_no_title_returns_none() -> None:
+    assert _no_match_reply_text(title=None, reason="no_match") is None
+    assert _no_match_reply_text(title="", reason="no_match") is None
+    assert _no_match_reply_text(title="   ", reason="no_match") is None
+
+
+def test_no_match_reply_text_surfaces_reason() -> None:
+    out = _no_match_reply_text(title="某文章", reason="sogou_blocked")
+    assert out is not None
+    assert "sogou_blocked" in out
+
+
 # ----------------------------------------------------- _ensure_chat_active
 
 
@@ -276,3 +310,314 @@ def test_auto_reply_dispatches_to_mac_applescript(tmp_path: Path) -> None:
     # The phone-side machinery must NOT be touched.
     assert server.send_request.await_count == 0
     assert adb.shell.await_count == 0
+
+
+# ------------------------------------------------------- send_no_match_receipt
+
+
+def test_send_no_match_receipt_sends_via_applescript() -> None:
+    """When auto_reply is enabled, the chat is whitelisted, and we have a
+    title, send_no_match_receipt fires the receipt via mac_applescript and
+    never touches phone machinery."""
+    from unittest.mock import AsyncMock, patch
+
+    from wxbot.auto_reply import send_no_match_receipt
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["Kevin Yan"],
+        prompt_path=Path("prompts/reply.md"),
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="mac_applescript")
+
+    fake_send = AsyncMock()
+    with patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            send_no_match_receipt(
+                title="Z Potentials | 某篇文章",
+                reason="no_match",
+                notification_key="key999",
+                context={"group": "Kevin Yan", "sender": "Kevin Yan"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        )
+
+    assert fake_send.await_count == 1
+    chat_label, text = fake_send.call_args[0]
+    assert chat_label == "Kevin Yan"
+    assert "Z Potentials" in text
+    assert "找不到正文链接" in text
+    assert "no_match" in text
+
+
+def test_send_no_match_receipt_skips_when_chat_not_whitelisted() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from wxbot.auto_reply import send_no_match_receipt
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["SomeoneElse"],
+        prompt_path=Path("prompts/reply.md"),
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="mac_applescript")
+
+    fake_send = AsyncMock()
+    with patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            send_no_match_receipt(
+                title="某文章",
+                reason="no_match",
+                notification_key="key999",
+                context={"group": "Kevin Yan", "sender": "Kevin Yan"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        )
+    assert fake_send.await_count == 0
+
+
+def test_send_no_match_receipt_skips_when_no_title() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from wxbot.auto_reply import send_no_match_receipt
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["Kevin Yan"],
+        prompt_path=Path("prompts/reply.md"),
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="mac_applescript")
+
+    fake_send = AsyncMock()
+    with patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            send_no_match_receipt(
+                title=None,
+                reason="no_card_detected",
+                notification_key="key999",
+                context={"group": "Kevin Yan", "sender": "Kevin Yan"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        )
+    assert fake_send.await_count == 0
+
+
+def test_send_no_match_receipt_skips_for_non_applescript_method() -> None:
+    """The receipt path is only implemented for mac_applescript today.
+    Other methods are deprecated per CLAUDE.md §7 and would need open_chat,
+    which we don't have a reliable key for in the no-match path."""
+    from unittest.mock import AsyncMock, patch
+
+    from wxbot.auto_reply import send_no_match_receipt
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["Kevin Yan"],
+        prompt_path=Path("prompts/reply.md"),
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="accessibility")
+
+    fake_send = AsyncMock()
+    with patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            send_no_match_receipt(
+                title="某文章",
+                reason="no_match",
+                notification_key="key999",
+                context={"group": "Kevin Yan", "sender": "Kevin Yan"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        )
+    assert fake_send.await_count == 0
+
+
+def test_auto_reply_plain_text_uses_opus_when_available() -> None:
+    """When Opus returns a one-liner, send it via mac_applescript verbatim."""
+    from unittest.mock import AsyncMock, patch
+
+    from wxbot.auto_reply import auto_reply_plain_text
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["Kevin Yan"],
+        prompt_path=Path("prompts/reply_summary.md"),
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="mac_applescript")
+
+    fake_send = AsyncMock()
+    with patch("wxbot.auto_reply._compose_plain_text_reply", return_value="还在改 wxbot 呢"), \
+         patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            auto_reply_plain_text(
+                message_text="今天忙什么呢",
+                context={"group": "Kevin Yan", "sender": "Kevin Yan"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        )
+
+    assert fake_send.await_count == 1
+    chat_label, text = fake_send.call_args[0]
+    assert chat_label == "Kevin Yan"
+    assert text == "还在改 wxbot 呢"
+
+
+def test_auto_reply_plain_text_falls_back_to_receipt_when_opus_unavailable() -> None:
+    """When Opus returns None (no SDK / no creds / call failed), still send
+    a hardcoded receipt so the user knows the bot is alive."""
+    from unittest.mock import AsyncMock, patch
+
+    from wxbot.auto_reply import auto_reply_plain_text
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["Kevin Yan"],
+        prompt_path=Path("prompts/reply_summary.md"),
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="mac_applescript")
+
+    fake_send = AsyncMock()
+    with patch("wxbot.auto_reply._compose_plain_text_reply", return_value=None), \
+         patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            auto_reply_plain_text(
+                message_text="hi",
+                context={"group": "Kevin Yan", "sender": "Kevin Yan"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        )
+
+    assert fake_send.await_count == 1
+    _, text = fake_send.call_args[0]
+    assert text == "收到 ✓"
+
+
+def test_auto_reply_plain_text_skips_when_chat_not_whitelisted() -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from wxbot.auto_reply import auto_reply_plain_text
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["SomeoneElse"],
+        prompt_path=Path("prompts/reply_summary.md"),
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="mac_applescript")
+
+    fake_send = AsyncMock()
+    with patch("wxbot.auto_reply._compose_plain_text_reply", return_value="x"), \
+         patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            auto_reply_plain_text(
+                message_text="hi",
+                context={"group": "Kevin Yan", "sender": "Kevin Yan"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        )
+    assert fake_send.await_count == 0
+
+
+def test_auto_reply_plain_text_enqueues_on_applescript_failure(
+    tmp_path, monkeypatch
+) -> None:
+    """AppleScript failure → queued for the flush loop, same shape as the
+    other reply paths."""
+    from unittest.mock import AsyncMock, patch
+
+    from wxbot import auto_reply_queue
+    from wxbot.auto_reply import auto_reply_plain_text
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+
+    monkeypatch.setenv("WXBOT_INBOX_DIR", str(tmp_path))
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["Kevin Yan"],
+        prompt_path=Path("prompts/reply_summary.md"),
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="mac_applescript")
+
+    fake_send = AsyncMock(side_effect=RuntimeError("wechat_not_running"))
+
+    with patch("wxbot.auto_reply._compose_plain_text_reply", return_value="一句话回应"), \
+         patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            auto_reply_plain_text(
+                message_text="测试消息",
+                context={"group": "Kevin Yan", "sender": "Kevin Yan"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        )
+
+    assert fake_send.await_count == 1
+    pending = auto_reply_queue.list_pending()
+    assert len(pending) == 1
+    assert pending[0].chat_label == "Kevin Yan"
+    assert pending[0].text == "一句话回应"
+    assert "plain_text_mac_applescript_failed" in pending[0].enqueued_reason
+
+
+def test_send_no_match_receipt_enqueues_on_applescript_failure(
+    tmp_path, monkeypatch
+) -> None:
+    """When the AppleScript call raises, the receipt should land in the
+    auto_reply_queue so the flush loop can retry — same recovery shape as
+    the main auto_reply_after_dispatch path."""
+    from unittest.mock import AsyncMock, patch
+
+    from wxbot import auto_reply_queue
+    from wxbot.auto_reply import send_no_match_receipt
+    from wxbot.config import AutoReplyConfig, ReplyConfig
+
+    monkeypatch.setenv("WXBOT_INBOX_DIR", str(tmp_path))
+
+    auto_reply_cfg = AutoReplyConfig(
+        enabled=True,
+        whitelist_chats=["Kevin Yan"],
+        prompt_path=Path("prompts/reply.md"),
+        vault_label="X Lab",
+    )
+    reply_cfg = ReplyConfig(method="mac_applescript")
+
+    fake_send = AsyncMock(side_effect=RuntimeError("wechat_not_running"))
+
+    with patch("wxbot.auto_reply.send_via_applescript", fake_send):
+        asyncio.run(
+            send_no_match_receipt(
+                title="某文章",
+                reason="no_match",
+                notification_key="key999",
+                context={"group": "Kevin Yan", "sender": "Kevin Yan"},
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        )
+
+    assert fake_send.await_count == 1
+    pending = auto_reply_queue.list_pending()
+    assert len(pending) == 1
+    assert pending[0].chat_label == "Kevin Yan"
+    assert "找不到正文链接" in pending[0].text
+    assert "no_match_mac_applescript_failed" in pending[0].enqueued_reason

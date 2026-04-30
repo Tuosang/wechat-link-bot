@@ -79,6 +79,35 @@ def _make_trigger_handler(
     keeps the old behaviour: dispatch only, no auto-reply.
     """
 
+    async def _maybe_send_no_match_receipt(
+        title: str | None,
+        reason: str,
+        notification_key: str | None,
+        ctx: dict[str, Any],
+    ) -> None:
+        """Send a fallback receipt when the card pipeline can't resolve a
+        URL (Sogou no_match / sogou_blocked / vision skipped / etc). No-op
+        if auto_reply isn't configured, so behaviour is unchanged for
+        users who never opted into auto_reply."""
+        if not auto_reply_cfg or not auto_reply_cfg.enabled:
+            return
+        from .auto_reply import send_no_match_receipt
+
+        try:
+            await send_no_match_receipt(
+                title=title,
+                reason=reason,
+                notification_key=notification_key,
+                context=ctx,
+                auto_reply_cfg=auto_reply_cfg,
+                reply_cfg=reply_cfg,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(
+                "auto_reply.no_match_unhandled",
+                error=str(exc) or type(exc).__name__,
+            )
+
     async def _maybe_auto_reply(
         result, raw_event: dict[str, Any], ctx: dict[str, Any]
     ) -> None:
@@ -126,6 +155,30 @@ def _make_trigger_handler(
             "at_target_name": event.at_target_name,
             "message_text": event.message_text,
         }
+
+        # Path 0: plain-text DM (no URL, no card hint) in a whitelisted
+        # private chat — generate a short Opus reply and send it back. No
+        # hermes_dispatch, no Obsidian write, no Sogou.
+        if event.plain_text:
+            if not auto_reply_cfg or not auto_reply_cfg.enabled:
+                # decision shouldn't have fired plain_text at all if
+                # whitelist was empty, but defend in depth.
+                return
+            from .auto_reply import auto_reply_plain_text
+
+            try:
+                await auto_reply_plain_text(
+                    message_text=event.message_text,
+                    context=ctx,
+                    auto_reply_cfg=auto_reply_cfg,
+                    reply_cfg=reply_cfg,
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "auto_reply.plain_text_unhandled",
+                    error=str(exc) or type(exc).__name__,
+                )
+            return
 
         # Path 1: plain-text URLs in notification — direct dispatch, no
         # phone interaction needed.
@@ -202,6 +255,22 @@ def _make_trigger_handler(
                 message="card-style message detected without resolvable title; "
                 "vision deps not installed (run `uv sync` to enable)",
             )
+            # Receipt: tell the human in-chat that we caught the card but
+            # couldn't resolve a URL. Only fires when a title was at least
+            # in the notification (event.card_title); otherwise we have
+            # nothing to reference and stay silent.
+            if event.card_title:
+                raw_data = (
+                    event.raw_event.get("data", {})
+                    if isinstance(event.raw_event, dict)
+                    else {}
+                )
+                await _maybe_send_no_match_receipt(
+                    title=event.card_title,
+                    reason="no_match",
+                    notification_key=raw_data.get("key"),
+                    ctx=ctx,
+                )
             return
 
         # Defer the heavy import — only loaded the first time a card is hit.
@@ -246,6 +315,18 @@ def _make_trigger_handler(
                 log.warning("auto_reply.unhandled", url=resolution.url, error=str(exc))
             return
 
+        # Path 2b failed (no_match / sogou_blocked / no_card_detected /
+        # ocr_empty / adb_error) — send a receipt so the human at least
+        # knows we caught the card. Prefer the OCR'd title from
+        # resolve_card; fall back to the notification card_title (Path 2a
+        # had a title but Sogou returned no match for it).
+        await _maybe_send_no_match_receipt(
+            title=resolution.title or event.card_title,
+            reason=resolution.reason,
+            notification_key=notification_key,
+            ctx=ctx,
+        )
+
     return _handle
 
 
@@ -255,10 +336,19 @@ async def _async_main(config: Config, *, config_dir: Path | None = None) -> None
         port=config.server.port,
         auth_token=config.auth_token,
     )
+    # Plain-text DM auto-reply: only chats in auto_reply.whitelist_chats fire
+    # plain_text triggers. Empty whitelist (or auto_reply disabled) ⇒ no
+    # behaviour change vs. before this feature.
+    plain_text_chats: set[str] = (
+        set(config.auto_reply.whitelist_chats)
+        if config.auto_reply.enabled
+        else set()
+    )
     engine = DecisionEngine(
         target_groups=config.target_groups,
         my_names=config.my_names,
         capture_mode=config.capture_mode,
+        plain_text_reply_chats=plain_text_chats,
     )
 
     # Capture the running event loop so the (synchronous) mp.weixin fetcher

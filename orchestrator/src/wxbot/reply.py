@@ -316,10 +316,11 @@ async def send_to_current_chat(
 
 
 # Default timeout for the send_text_to_chat WS request. Must accommodate the
-# APK's settle delay (~1.1s) before it queries the a11y node tree, plus a
-# margin for WeChat cold-start. 15s is generous but cheap because the APK
-# only sends a response once the action lands.
-_SEND_TEXT_TO_CHAT_TIMEOUT_S = 15.0
+# APK's settle delay (~1.1s) plus the a11y service's POLL_TIMEOUT_MS (10s)
+# while waiting for ChattingMainUI to settle, plus margin for WeChat cold-
+# start. 25s is generous but cheap because the APK only sends a response
+# once the action lands.
+_SEND_TEXT_TO_CHAT_TIMEOUT_S = 25.0
 
 
 async def send_via_accessibility(

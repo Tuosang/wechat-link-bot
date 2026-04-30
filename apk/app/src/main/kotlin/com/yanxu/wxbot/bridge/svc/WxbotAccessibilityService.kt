@@ -80,13 +80,16 @@ class WxbotAccessibilityService : AccessibilityService() {
      * 5 s timeout is the simplest robust answer.
      */
     fun sendTextToCurrentChat(text: String): Boolean {
+        Log.i(TAG, "sendTextToCurrentChat: begin chars=${text.length}")
         // 1. Poll for an editable EditText inside a WeChat root.
         val located = waitForChatInput()
         if (located == null) {
             Log.w(TAG, "sendTextToCurrentChat: editable input field not found in active window")
+            dumpTreeSnapshot("input-not-found")
             return false
         }
         val (root, edit) = located
+        Log.i(TAG, "sendTextToCurrentChat: input found cls=${edit.className} editable=${edit.isEditable}")
 
         // 2. Set text via ACTION_SET_TEXT. ACTION_SET_TEXT replaces the entire
         //    field contents, which is what we want — we don't append to a
@@ -106,6 +109,7 @@ class WxbotAccessibilityService : AccessibilityService() {
             Log.w(TAG, "sendTextToCurrentChat: ACTION_SET_TEXT rejected")
             return false
         }
+        Log.i(TAG, "sendTextToCurrentChat: ACTION_SET_TEXT ok")
 
         // 3. Locate and tap the send button. Prefer a fresh WeChat root in
         //    case the node tree re-laid-out after ACTION_SET_TEXT (the send
@@ -116,9 +120,47 @@ class WxbotAccessibilityService : AccessibilityService() {
         val send = findFirstSendButton(rootAfter)
         if (send == null) {
             Log.w(TAG, "sendTextToCurrentChat: send button not found")
+            dumpTreeSnapshot("send-not-found")
             return false
         }
-        return send.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        Log.i(TAG, "sendTextToCurrentChat: send button found cls=${send.className} text='${send.text}' desc='${send.contentDescription}'")
+        val ok = send.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        Log.i(TAG, "sendTextToCurrentChat: ACTION_CLICK result=$ok")
+        return ok
+    }
+
+    /**
+     * Diagnostic dump of the current WeChat node tree. Logs class + text +
+     * desc + clickable + editable for every node up to a hard cap so we can
+     * see why findFirstEditable / findFirstSendButton missed. Cheap when
+     * tree is small; capped to avoid runaway log spam on giant lists.
+     */
+    private fun dumpTreeSnapshot(reason: String) {
+        val root = findWeChatRoot()
+        if (root == null) {
+            Log.w(TAG, "dumpTreeSnapshot[$reason]: no WeChat root in active window")
+            return
+        }
+        Log.i(TAG, "dumpTreeSnapshot[$reason]: root cls=${root.className} pkg=${root.packageName} children=${root.childCount}")
+        val queue: ArrayDeque<Pair<AccessibilityNodeInfo, Int>> = ArrayDeque()
+        queue.addLast(root to 0)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 200) {
+            val (node, depth) = queue.removeFirst()
+            visited += 1
+            val cls = node.className?.toString().orEmpty()
+            val text = node.text?.toString()?.take(40).orEmpty()
+            val desc = node.contentDescription?.toString()?.take(40).orEmpty()
+            // Only log nodes that might be candidates: editable, clickable,
+            // or have non-empty text/desc. Skips pure layout containers.
+            if (node.isEditable || node.isClickable || text.isNotEmpty() || desc.isNotEmpty()) {
+                Log.i(TAG, "tree[$depth] cls=$cls editable=${node.isEditable} clickable=${node.isClickable} text='$text' desc='$desc'")
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let { queue.addLast(it to depth + 1) }
+            }
+        }
+        Log.i(TAG, "dumpTreeSnapshot[$reason]: visited=$visited")
     }
 
     /**
@@ -210,10 +252,13 @@ class WxbotAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * BFS for a clickable node whose visible text or content description
-     * matches one of [SEND_BUTTON_LABELS]. We exclude EditText nodes so a
-     * user typing the literal "发送" inside the message field doesn't get
-     * mis-tapped.
+     * BFS for a node whose visible text or content description matches one
+     * of [SEND_BUTTON_LABELS], then walk up parents to the first clickable
+     * ancestor. WeChat (and most modern Android UI) frequently puts the
+     * label on a TextView child while the click handler lives on a parent
+     * container — matching only same-node `text + isClickable` misses the
+     * real button. We exclude EditText nodes so a user typing the literal
+     * "发送" inside the message field doesn't get mis-tapped.
      */
     private fun findFirstSendButton(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
         val queue: ArrayDeque<AccessibilityNodeInfo> = ArrayDeque()
@@ -224,11 +269,22 @@ class WxbotAccessibilityService : AccessibilityService() {
             visited += 1
             val cls = node.className?.toString().orEmpty()
             val isEdit = cls == "android.widget.EditText" || cls.endsWith(".EditText")
-            if (!isEdit && node.isClickable) {
+            if (!isEdit) {
                 val text = node.text?.toString()?.trim().orEmpty()
                 val desc = node.contentDescription?.toString()?.trim().orEmpty()
-                if (text in SEND_BUTTON_LABELS || desc in SEND_BUTTON_LABELS) {
-                    return node
+                // Exact match OR prefix match — newer WeChat versions sometimes
+                // suffix the label (e.g. "发送 (Enter)" on tablets).
+                val matches = text in SEND_BUTTON_LABELS
+                    || desc in SEND_BUTTON_LABELS
+                    || SEND_BUTTON_LABELS.any { text.startsWith(it) || desc.startsWith(it) }
+                if (matches) {
+                    var candidate: AccessibilityNodeInfo? = node
+                    var hops = 0
+                    while (candidate != null && hops < 5) {
+                        if (candidate.isClickable) return candidate
+                        candidate = candidate.parent
+                        hops += 1
+                    }
                 }
             }
             for (i in 0 until node.childCount) {
@@ -261,8 +317,11 @@ class WxbotAccessibilityService : AccessibilityService() {
          * ChattingMainUI to settle after the PendingIntent fires. 5 s is
          * comfortably above the worst-case cold-start observed (~1.5 s)
          * and well below the Mac-side request timeout (default 15 s).
+         * Bumped from 5000 → 10000 because the orchestrator-side timeout
+         * is 15 s and we observed cold-start cases where ChattingMainUI
+         * was still loading at 5 s.
          */
-        private const val POLL_TIMEOUT_MS = 5000L
+        private const val POLL_TIMEOUT_MS = 10000L
 
         /**
          * Polling interval. 200 ms is fast enough that a typical 600-1000 ms

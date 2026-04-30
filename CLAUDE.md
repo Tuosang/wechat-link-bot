@@ -3,7 +3,9 @@
 > 本文件是 **Agent 上下文**：未来任何 Claude Code / Codex / Cursor 会话接手本项目时的唯一事实来源。
 > 不要复述 README 里已有的内容；本文档专注 **决策、约束、已知问题** —— 那些读代码读不出来的事。
 
-最近一次大改：2026-04-26（多源 fetcher + 24h dedup + 敏感路由 + 主动回复 + MessagingStyle 解析全部上线）。
+最近一次大改：2026-04-28（reply 路径**整体迁移到 Mac AppleScript**：Android a11y 路径因新版微信加固报废，ADBKeyBoard 路径不稳，最终通过 Mac WeChat 4.x 的 ⌘V+Enter 走通端到端）。
+
+历史：2026-04-26（多源 fetcher + 24h dedup + 敏感路由 + 主动回复 + MessagingStyle 解析全部上线）。
 
 ---
 
@@ -71,7 +73,40 @@ status: read | pending-summary | pending-manual | error
 - 实现在 `wxbot/dedup.py::_url_key`；改动会直接影响"什么算重复"，慎改
 - 持久化到 `~/Documents/wxbot-inbox/dedup.jsonl`（追加写，启动时全量加载）
 
-### 7. EXTRA_MESSAGES 优先于 EXTRA_TEXT（2026-04-26）
+### 7. Reply 路径锁定 `mac_applescript`（2026-04-28）
+
+**今日整体迁移**。`config.yaml::reply.method = "mac_applescript"`。其他三种全部失效或不稳：
+
+| 方法 | 状态 | 原因 |
+|---|---|---|
+| `accessibility` | ❌ 死路 | 新版微信给 ChattingMainUI 加固，a11y 服务 BFS 整个 root 只能拿到 2 个节点，看不见输入框/发送按钮（`dumpTreeSnapshot` 实测 visited=2）。同样的现象在 `uiautomator dump` 上也复现 —— FLAG_SECURE 类机制屏蔽 |
+| `adbkeyboard` | ⚠️ 不稳 | 第一次注入 OK，第二次起 ADB_INPUT_TEXT 广播 `result=0` 但文字不进输入框（IME 切换后 InputConnection 没立刻 bind），需要进一步 debug |
+| `clipboard` | ⚠️ 几乎不可用 | macOS↔Android 剪贴板不会自动同步，需要 scrcpy/Universal Clipboard |
+| **`mac_applescript`** | ✅ **当前生产路径** | 完全绕过手机自动化，Mac 端直接驱动 Mac WeChat |
+
+**Mac AppleScript 路径的两个硬性前提**：
+1. **Mac 上必须登录 bot 的微信账号**（用户的 Mac 上确认是 bot 账号；`exists process "WeChat"` 必须 true）
+2. **目标聊天必须是 Mac WeChat 当前激活的那个**（reply_mac.py 不会自己导航 —— 见下条）
+
+**reply_mac.py 的 ⌘F bug（已 fix）**：旧版 `_APPLESCRIPT` 用 `⌘F → 输入名字 → Enter` 来"搜聊天"。这在微信 Mac 3.x 是 inline 联系人搜索，**4.x 改成打开独立的"搜一搜"窗口**（搜公众号文章/视频，不是聊天）。结果所有 ⌘V 落到搜一搜里，消息根本没发。已删掉 ⌘F 全部步骤，新流程：`activate WeChat → 等 0.4s → pbcopy → ⌘V → Enter`。**前提就是聊天已激活**。
+
+**后果 / 局限**：
+- bot 收到任何 whitelist_chat 的消息后，对应聊天会自动 bubble 到 Mac WeChat 联系人列表顶部并保持选中状态，所以"链接进来 → 触发 reply → 聊天还是激活的"这条路径在用户连续使用时是稳定的
+- 但如果用户中途**点了别的聊天**或**切到搜一搜窗口** → reply 会发到错误目标。需要文档化"使用过程中不要切聊天"的约束
+- WeChat for Mac 没有 AppleScript dictionary，UI hierarchy（`entire contents of window 1`）也是空的，**没法程序化点联系人**。要导航需要靠绝对坐标点击或键盘快捷键序列，4.x 的快捷键还在摸索（⌘1/⌘2 是侧栏切换，没找到"按名字打开聊天"的官方 binding）
+
+### 8. APK 重装后必须重绑 NotificationListenerService（2026-04-28）
+
+`./scripts/install_apk.sh` 跑完后，dumpsys 看 NotifyService 还显示 bound，但 Android 不会再把通知派发给它（实测：WeChat 通知 11:01 到达系统但 NotifyService 56 分钟无活动）。**必须**：
+
+```bash
+adb shell cmd notification disallow_listener com.yanxu.wxbot.bridge/.svc.NotifyService
+adb shell cmd notification allow_listener com.yanxu.wxbot.bridge/.svc.NotifyService
+```
+
+未来要把这两行直接加到 `install_apk.sh` 末尾。否则用户会看到"消息没回 + 没日志 + 一切看起来正常"的最坑爹状态。
+
+### 9. EXTRA_MESSAGES 优先于 EXTRA_TEXT（2026-04-26）
 - WeChat 把 N 条新消息合并到一个 notification 时，`EXTRA_TEXT` 只剩聚合摘要 `[N条]X: latest...`，前 N-1 条原文丢失
 - APK 端 `NotifyService.kt` 读 `NotificationCompat.MessagingStyle.extractMessagingStyleFromNotification(...)`，把每条独立 message 序列化进 envelope 的 `messages: [{text, time_ms, sender}]`
 - Mac 端 `decision.py`：`messages` 非空 → 逐条展开；为空 → 回退老的 EXTRA_TEXT 路径
@@ -161,7 +196,7 @@ status: read | pending-summary | pending-manual | error
 - ✅ 多源 fetcher：mp.weixin / YouTube / 抖音 / 小红书（`fetchers/__init__.py` 路由）
 - ✅ MessagingStyle 解析：合并通知里的每条原文都能展开（APK + Mac 端都已部署）
 - ✅ CLI 子命令：`wxbot refresh` / `refresh-all-pending` / `reply --text` 全部可用
-- ✅ 主动回复（MVP）：clipboard / ADBKeyBoard 两通道；坐标在 `config.yaml::reply` 配
+- ✅ 主动回复（生产）：**`mac_applescript` 路径**已端到端验证通（Opus 摘要 → Mac WeChat ⌘V+Enter）。clipboard / ADBKeyBoard / accessibility 都改为弃用（保留代码但默认不走）
 
 启动命令（标准）：
 ```bash
@@ -213,12 +248,15 @@ scrcpy 跑着之后：
 - [x] **多源 fetcher** —— mp.weixin / YouTube / 抖音 / 小红书全部独立模块，`fetchers/__init__.py` 路由
 - [x] **MessagingStyle 解析** —— APK 端读 `EXTRA_MESSAGES` 把每条原文独立推上来，Mac 端 `decision.py` 逐条展开
 
-### P2 — 新场景（按用户反馈优先级）
-- [ ] **回复"自动选聊天"**：当前 `wxbot reply` 要求用户手动打开聊天；未来加 `wxbot reply --to <群名>` 走 ADB 唤起 PendingIntent 或搜索
+### P2 — 新场景（按用户反馈优先级，2026-04-28 user 提）
+- [ ] **私聊任意消息触发 reply**：当前 trigger 只在有 URL/卡片时触发。要扩展到"私聊（chat_type=私聊）任意消息进来都 reply 一句"。无 URL 时回 "收到 ✓" 或 Opus 一句话上下文回应。需要扩 `auto_reply.whitelist_chats` 配置（当前只有 "Kevin Yan"）
+- [ ] **群聊 @Bot 触发 reply（±60s 上下文）**：检测到 `my_names`（已配 ["Bot","Kevin","凯文"]）出现在群消息 → 攒 ±60s 同群消息作为上下文 → Opus 一句话回。需要 per-chat rolling buffer（新增 `chat_buffer.py`）。延迟 60s 收集后向消息 user 已确认可接受
+- [ ] **Sogou 0 结果 / 模糊匹配 fallback**：当前两种失败都让流程死掉（不写 Obsidian、不 reply）：(a) Sogou 完全找不到（如 Z Potentials 这种小公众号没被索引），(b) Sogou 返回相近但不是同一篇（标题相似度 < 阈值）。修法：写 `status: pending-manual` skeleton + 发 fallback reply "已捕到《XX》卡片但找不到正文链接（Sogou no_result / title_mismatch），请补 URL 后我再处理"。让用户至少有回执
 - [ ] **图片消息处理**：`uv sync` 装 OCR，ADB 自动 tap 卡片 → 截图 → OCR → Sogou（cv2/easyocr ~1.5GB）
 - [ ] **语音消息转写**：`[语音]` → ADB tap → 长按 → 转文字 → 抓
 - [ ] **小红书 / 抖音 fetch 健壮化**：现在是 best-effort 抽 RENDER_DATA / __INITIAL_STATE__，页面结构改了就崩；考虑 playwright fallback 走 JS 渲染
 - [ ] **抖音 / 小红书摘要质量**：JSON 抽出来的字段（caption / 标签）信息密度低，Opus 摘要不出彩；可能要单独 prompt 模板
+- [ ] **`wxbot reply --to <chat>` 自动选聊天**：现在 mac_applescript 假设目标聊天已激活。要做"按名字开聊"还得等微信暴露稳定的 UI 层级或者 keyboard binding
 
 ### P3 — 架构升级
 - [ ] **本地小模型分流**：简单消息走 Haiku，复杂走 Opus（成本优化，目前全 Opus）

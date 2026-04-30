@@ -65,9 +65,34 @@ log = structlog.get_logger(__name__)
 # args. We deliberately keep this short — every extra step is another way
 # the WeChat UI can drift.
 #
+# IMPORTANT — WeChat for Mac 4.x changed ⌘F semantics:
+#   In WeChat 3.x, ⌘F focused the inline contact-search field at the top of
+#   the chat list, allowing "type chat name + Enter" to navigate. In 4.x,
+#   ⌘F instead opens a SEPARATE "搜一搜" (Search) window that searches
+#   public articles / mini-programs, not chats. Driving ⌘F + chat-name +
+#   Enter therefore lands all subsequent ⌘V / Enter keystrokes inside the
+#   article-search window — completely missing the chat. (Verified
+#   2026-04-28 on user's setup; reply_mac was silently no-op until this
+#   diagnosis.)
+#
+# Workaround: drop the ⌘F navigation entirely. Send to whichever chat is
+# currently *active* in WeChat. WeChat for Mac does NOT expose chat list
+# rows via the Accessibility hierarchy (entire window contents return
+# empty when probed via `entire contents`), so we cannot programmatically
+# click a contact either. The caller must arrange for the target chat to
+# be active before invoking this function — easiest way: when handling an
+# incoming WeChat notification, the corresponding chat naturally bubbles
+# to the top of the list and (if the user clicks the notification) becomes
+# the active chat.
+#
+# `chat_label` is currently *advisory only* — it's logged so we have a
+# trail of "what we intended to send to whom" but no UI step actually
+# uses it. We keep it in the signature for forward-compatibility (in case
+# a future WeChat update re-exposes UI / restores ⌘F semantics).
+#
 # Notes on individual steps:
-#   * ``delay 0.6``: search results need ~400-700ms to populate after typing.
-#   * ``delay 0.4``: the chat needs to render so the composer takes paste.
+#   * ``delay 0.4``: WeChat's frontmost transition needs ~300-400ms to
+#     fully take focus on the chat input.
 #   * ``key code 36``: Return key. We use key code instead of
 #     ``keystroke return`` because some keymaps remap Return.
 _APPLESCRIPT = r"""
@@ -78,8 +103,9 @@ on run argv
   set chatLabel to item 1 of argv
   set messageText to item 2 of argv
 
-  -- 1. Ensure WeChat is running. `activate` will launch it if installed but
-  --    we want to fail loud rather than silently boot it.
+  -- 1. Ensure WeChat is running. We don't auto-launch — fail loud so the
+  --    operator sees the actionable error rather than a silently-empty
+  --    transcript later.
   tell application "System Events"
     if not (exists process "WeChat") then
       error "wechat_not_running" number 1002
@@ -89,46 +115,31 @@ on run argv
   tell application "WeChat" to activate
   delay 0.3
 
+  -- 2. Bring WeChat to the front. We assume the target chat is already
+  --    the active chat in the main window (see module docstring for why).
   tell application "System Events"
     tell process "WeChat"
       set frontmost to true
-
-      -- 2. Open the in-app search via the standard hotkey.
-      keystroke "f" using command down
-      delay 0.3
-
-      -- 3. Type the chat label. `keystroke` handles ASCII + most CJK on
-      --    macOS 13+ when the input source is "ABC" or "Pinyin"; if the
-      --    user's IME state mangles it we'd see chat_not_found below.
-      keystroke chatLabel
-      delay 0.6
-
-      -- 4. Activate the top search result.
-      key code 36
-      delay 0.4
     end tell
   end tell
+  delay 0.4
 
-  -- 5. Load text onto the clipboard via pbcopy. We do this in
-  --    AppleScript-land so the entire flow is one osascript invocation
-  --    (simpler subprocess management on the Python side).
-  --
-  --    `do shell script` runs through /bin/sh, so we use a heredoc-style
-  --    pipe to avoid quote-escaping the message body. The script body is
-  --    fixed; only `messageText` is variable, and we pass it via stdin.
-  set pbProc to do shell script "/usr/bin/pbcopy" & " <<'WXBOT_EOF'
+  -- 3. Load text onto the clipboard via pbcopy. `do shell script` runs
+  --    through /bin/sh; we use a heredoc-style pipe to avoid quote-
+  --    escaping the message body. The script body is fixed; only
+  --    `messageText` is variable, and we pass it via stdin.
+  do shell script "/usr/bin/pbcopy" & " <<'WXBOT_EOF'
 " & messageText & "
 WXBOT_EOF"
-
   delay 0.15
 
+  -- 4. Paste + send. The active chat's composer field already has focus
+  --    (WeChat keeps composer focus when its main window is forefronted)
+  --    so ⌘V drops text into the right place.
   tell application "System Events"
     tell process "WeChat"
-      -- 6a. Paste from clipboard.
       keystroke "v" using command down
-      delay 0.2
-
-      -- 6b. Send.
+      delay 0.25
       key code 36
     end tell
   end tell

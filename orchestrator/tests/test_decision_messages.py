@@ -131,3 +131,105 @@ async def test_messages_with_sender_prefix_already_present() -> None:
     await engine.on_event(ev)
     assert len(captured) == 1
     assert captured[0].sender == "Kevin"
+
+
+# ---------------------------------------- plain-text DM auto-reply trigger
+
+
+def _make_engine_with_plain_text(whitelist: set[str]) -> tuple[DecisionEngine, list[TriggerEvent]]:
+    captured: list[TriggerEvent] = []
+
+    async def handler(trig: TriggerEvent) -> None:
+        captured.append(trig)
+
+    engine = DecisionEngine(
+        target_groups=[],
+        my_names=["Bot"],
+        capture_mode="all",
+        plain_text_reply_chats=whitelist,
+    )
+    engine.set_trigger_handler(handler)
+    return engine, captured
+
+
+@pytest.mark.asyncio
+async def test_plain_text_dm_in_whitelist_fires_trigger() -> None:
+    engine, captured = _make_engine_with_plain_text({"Kevin Yan"})
+    # WeChat DM notifications carry no "Name: msg" prefix — the title IS the
+    # contact name, the body is the raw message.
+    ev = _event(title="Kevin Yan", text="今天忙什么呢")
+    await engine.on_event(ev)
+    assert len(captured) == 1
+    trig = captured[0]
+    assert trig.plain_text is True
+    assert trig.group_name == "Kevin Yan"
+    assert trig.message_text == "今天忙什么呢"
+    assert trig.urls == []
+    assert trig.has_card_hint is False
+
+
+@pytest.mark.asyncio
+async def test_plain_text_dm_not_in_whitelist_is_dropped() -> None:
+    engine, captured = _make_engine_with_plain_text({"Kevin Yan"})
+    ev = _event(title="某陌生人", text="hi")
+    await engine.on_event(ev)
+    assert captured == []
+
+
+@pytest.mark.asyncio
+async def test_plain_text_with_card_hint_does_not_fire_plain_text_branch() -> None:
+    """A `[图片]`-only DM should still be dropped — we don't reply to image
+    notifications because there's nothing to reflect."""
+    engine, captured = _make_engine_with_plain_text({"Kevin Yan"})
+    ev = _event(title="Kevin Yan", text="[图片]")
+    await engine.on_event(ev)
+    assert captured == []
+
+
+@pytest.mark.asyncio
+async def test_plain_text_url_message_takes_url_branch_not_plain_text() -> None:
+    """When the DM has a URL, it should fire the URL trigger (plain_text=False)
+    so the existing capture pipeline runs, not the plain-text reply branch.
+
+    Uses the explicit-sender notification format ("Name: body") that WeChat
+    sometimes produces for DMs (cf. real inbox.jsonl entries with
+    sender="Kevin Yan" alongside ones with sender=null)."""
+    engine, captured = _make_engine_with_plain_text({"Kevin Yan"})
+    ev = _event(
+        title="Kevin Yan",
+        text="Kevin Yan: 看这个 https://mp.weixin.qq.com/s/SOMETHING",
+    )
+    await engine.on_event(ev)
+    assert len(captured) == 1
+    assert captured[0].plain_text is False
+    assert captured[0].urls == ["https://mp.weixin.qq.com/s/SOMETHING"]
+
+
+@pytest.mark.asyncio
+async def test_plain_text_group_message_does_not_fire() -> None:
+    """Group plain text (with parsed sender ≠ title) is intentionally still
+    dropped — that's the @Bot-with-context P2 task, not this one."""
+    engine, captured = _make_engine_with_plain_text({"Kevin Yan", "AI 同学会"})
+    # Group format: "Sender: body". sender != title.
+    ev = _event(title="AI 同学会", text="Kevin Yan: 大家好")
+    await engine.on_event(ev)
+    assert captured == []
+
+
+@pytest.mark.asyncio
+async def test_plain_text_dm_dedups_repeat_post() -> None:
+    engine, captured = _make_engine_with_plain_text({"Kevin Yan"})
+    ev = _event(title="Kevin Yan", text="今天忙什么呢")
+    await engine.on_event(ev)
+    await engine.on_event(ev)  # same key + text within TTL
+    assert len(captured) == 1
+
+
+@pytest.mark.asyncio
+async def test_plain_text_disabled_when_whitelist_empty() -> None:
+    """No whitelist ⇒ plain-text branch is dead — same behaviour as before
+    this feature was added."""
+    engine, captured = _make_engine_with_plain_text(set())
+    ev = _event(title="Kevin Yan", text="hello")
+    await engine.on_event(ev)
+    assert captured == []

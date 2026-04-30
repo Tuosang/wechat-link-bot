@@ -35,6 +35,9 @@ apk/.cxx/
 .DS_Store
 *.iml
 
+# ===== Claude Code local worktrees =====
+.claude/
+
 # ===== Runtime artifacts =====
 *.log
 logs/

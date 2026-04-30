@@ -102,6 +102,11 @@ class TriggerEvent:
     # is here. Lets the dispatcher Sogou-search by title instead of running
     # the screenshot+OCR fallback.
     card_title: str | None = None
+    # True when this trigger fired purely for a plain-text DM (no URL, no
+    # card hint). Routed to auto_reply_plain_text — bypasses hermes_dispatch
+    # / Obsidian / Sogou entirely. Only set in capture_mode="all" for chats
+    # in plain_text_reply_chats.
+    plain_text: bool = False
 
 
 TriggerHandler = Callable[[TriggerEvent], Awaitable[None]]
@@ -159,10 +164,12 @@ class DecisionEngine:
         dedup_ttl_seconds: float = DEDUP_TTL_SECONDS,
         at_context_ttl_seconds: float = AT_CONTEXT_TTL_SECONDS,
         lookback_ttl_seconds: float = LOOKBACK_TTL_SECONDS,
+        plain_text_reply_chats: set[str] | None = None,
     ) -> None:
         self._target_groups: set[str] = set(target_groups)
         self._my_names: list[str] = list(my_names)
         self._capture_mode = capture_mode
+        self._plain_text_reply_chats: set[str] = set(plain_text_reply_chats or ())
         self._dedup = _DedupCache(ttl_seconds=dedup_ttl_seconds)
         self._handler: TriggerHandler | None = None
         self._handler_lock = asyncio.Lock()
@@ -424,9 +431,49 @@ class DecisionEngine:
 
         "Substantive content" = at least one URL OR a card hint with a title.
         Plain text/sticker messages still get dropped to keep noise out of the
-        knowledge base.
+        knowledge base — except for plain-text DMs in
+        ``plain_text_reply_chats``, which fire a separate ``plain_text=True``
+        trigger so the auto-reply pipeline can respond conversationally.
         """
         if not urls and not (has_card_hint and card_title):
+            # Plain-text DM auto-reply branch: only for whitelisted private
+            # chats. Group plain text is intentionally still dropped (the
+            # @Bot ±60s lookahead is a separate P2 task).
+            is_plain_text_dm = (
+                bool(self._plain_text_reply_chats)
+                and title in self._plain_text_reply_chats
+                and not has_card_hint  # exclude [图片] / [视频] / 小程序 etc.
+                and bool(body.strip())
+                # DM heuristic: WeChat DMs don't carry a "Name: msg" prefix,
+                # so _split_sender returns sender=None. Group messages have
+                # a parsed sender that differs from title.
+                and (sender is None or sender == title)
+            )
+            if is_plain_text_dm:
+                dedup_key = self._dedup_key(key, text)
+                if self._dedup.seen(dedup_key):
+                    log.debug("decision.skip.dedup_plain_text", title=title)
+                    return
+                at_target = self._my_names[0] if self._my_names else "*all*"
+                trig = TriggerEvent(
+                    group_name=title,
+                    sender=sender,
+                    message_text=body,
+                    urls=[],
+                    at_target_name=at_target,
+                    raw_event=event,
+                    has_card_hint=False,
+                    card_title=None,
+                    plain_text=True,
+                )
+                log.info(
+                    "decision.trigger",
+                    group=title,
+                    sender=sender,
+                    mode="all-plain-text-dm",
+                )
+                await self._fire(trig)
+                return
             log.debug("decision.skip.no_content", title=title)
             return
 
